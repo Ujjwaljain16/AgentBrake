@@ -41,6 +41,8 @@ export const PathRuleSchema = z.strictObject({
     /** Directory relative paths are resolved against (default: AgentBrake's working directory). */
     base_dir: z.string().optional(),
     case_insensitive: z.boolean().optional(),
+    /** Refuse calls that leave the argument out (the tool may have an unsafe default or an alias). */
+    required: z.boolean().default(false),
     /** Resolve symlinks with realpath before comparing (catches links out of an allowed dir). */
     resolve_symlinks: z.boolean().default(false),
     action: ViolationActionSchema.optional()
@@ -53,7 +55,7 @@ export const UrlRuleSchema = z.strictObject({
     type: z.literal("url"),
     tool: ToolSelectorSchema,
     argument: z.string().min(1),
-    allowed_schemes: z.array(z.string().min(1)).min(1).optional(),
+    allowed_schemes: z.array(z.string().min(1)).min(1).default(["http", "https"]),
     /** Exact hosts or "*.example.com" (subdomains). If set, other hosts are refused. */
     allowed_hosts: z.array(z.string().min(1)).min(1).optional(),
     denied_hosts: z.array(z.string().min(1)).min(1).optional(),
@@ -63,6 +65,8 @@ export const UrlRuleSchema = z.strictObject({
     resolve_dns: z.boolean().default(false),
     /** Refuse URLs carrying user:password@ credentials. */
     deny_credentials: z.boolean().default(true),
+    /** Refuse calls that leave the argument out. */
+    required: z.boolean().default(false),
     action: ViolationActionSchema.optional()
 });
 

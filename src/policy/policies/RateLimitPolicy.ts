@@ -1,5 +1,4 @@
-import { CallToolRequest } from "@modelcontextprotocol/sdk/types.js";
-import { AgentRuntimeState, Policy, PolicyResult } from "../types.js";
+import { CallToolRequest, AgentRuntimeState, Policy, PolicyResult } from "../types.js";
 
 /**
  * Sliding-window rate limit over forwarded calls. Warns at 80% of capacity, blocks at the limit.

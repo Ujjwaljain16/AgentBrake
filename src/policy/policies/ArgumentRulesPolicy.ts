@@ -1,8 +1,7 @@
-import { CallToolRequest } from "@modelcontextprotocol/sdk/types.js";
-import { AgentRuntimeState, Policy, PolicyResult } from "../types.js";
+import { CallToolRequest, AgentRuntimeState, Policy, PolicyResult, toolSet } from "../types.js";
 import { ArgumentRule, PathRule, UrlRule, ViolationAction } from "../../config/schema.js";
-import { canonicalizePath, isWithin, PathOptions, Platform } from "../semantic/paths.js";
-import { canonicalizeUrl, hostMatches, isPrivateHost, resolvesToPrivate, Lookup } from "../semantic/urls.js";
+import { canonicalizePath, canonicalizeRoots, isWithin, PathOptions, Platform } from "../semantic/paths.js";
+import { canonicalizeUrl, hostMatches, isPrivateHost, resolvesToPrivate, Lookup, DNS_TIMEOUT_MS } from "../semantic/urls.js";
 
 interface CompiledPathRule {
     rule: PathRule;
@@ -15,7 +14,7 @@ interface CompiledPathRule {
 interface CompiledUrlRule {
     rule: UrlRule;
     tools: Set<string>;
-    schemes?: Set<string>;
+    schemes: Set<string>;
 }
 
 export interface ArgumentRulesOptions {
@@ -37,7 +36,7 @@ export class ArgumentRulesPolicy implements Policy {
 
     constructor(rules: ArgumentRule[], private defaultAction: ViolationAction = "block", private opts: ArgumentRulesOptions = {}) {
         for (const rule of rules) {
-            const tools = new Set(Array.isArray(rule.tool) ? rule.tool : [rule.tool]);
+            const tools = toolSet(rule.tool);
             if (rule.type === "path") {
                 const options: PathOptions = {
                     platform: opts.platform,
@@ -46,25 +45,18 @@ export class ArgumentRulesPolicy implements Policy {
                     caseInsensitive: rule.case_insensitive,
                     resolveSymlinks: rule.resolve_symlinks
                 };
-                const root = (dir: string) => {
-                    const c = canonicalizePath(dir, options);
-                    if (!c.ok) throw new Error(`Invalid directory '${dir}' in path rule: ${c.reason}`);
-                    return c.path;
-                };
                 this.pathRules.push({
                     rule,
                     tools,
                     options,
-                    within: rule.within?.map(root),
-                    notWithin: rule.not_within?.map(root)
+                    within: rule.within && canonicalizeRoots(rule.within, options, "path rule"),
+                    notWithin: rule.not_within && canonicalizeRoots(rule.not_within, options, "path rule")
                 });
             } else {
                 this.urlRules.push({
                     rule,
                     tools,
-                    schemes: rule.allowed_schemes
-                        ? new Set(rule.allowed_schemes.map(s => s.toLowerCase().replace(/:$/, "")))
-                        : undefined
+                    schemes: new Set((rule.allowed_schemes ?? ["http", "https"]).map(s => s.toLowerCase().replace(/:$/, "")))
                 });
             }
         }
@@ -73,27 +65,41 @@ export class ArgumentRulesPolicy implements Policy {
     async validate(request: CallToolRequest, _state: AgentRuntimeState): Promise<PolicyResult | null> {
         const toolName = request.params.name;
         const args = (request.params.arguments ?? {}) as Record<string, unknown>;
+        // A warning lets the call through, so it must not stop later rules from refusing it.
+        let warning: PolicyResult | null = null;
 
         for (const compiled of this.pathRules) {
             if (!compiled.tools.has(toolName)) continue;
-            const values = this.values(args, compiled.rule.argument);
-            if (values === null) return this.violation(compiled.rule, toolName, "is not a string or list of strings");
-            for (const value of values) {
-                const problem = this.checkPath(compiled, value);
-                if (problem) return this.violation(compiled.rule, toolName, problem);
-            }
+            const result = await this.checkRule(compiled.rule, toolName, args, v => this.checkPath(compiled, v));
+            if (result && result.action !== "warn") return result;
+            warning ??= result;
         }
 
+        // One DNS time limit for the whole call, however many URLs it carries.
+        const dnsDeadline = Date.now() + DNS_TIMEOUT_MS;
         for (const compiled of this.urlRules) {
             if (!compiled.tools.has(toolName)) continue;
-            const values = this.values(args, compiled.rule.argument);
-            if (values === null) return this.violation(compiled.rule, toolName, "is not a string or list of strings");
-            for (const value of values) {
-                const problem = await this.checkUrl(compiled, value);
-                if (problem) return this.violation(compiled.rule, toolName, problem);
-            }
+            const result = await this.checkRule(compiled.rule, toolName, args, v => this.checkUrl(compiled, v, dnsDeadline));
+            if (result && result.action !== "warn") return result;
+            warning ??= result;
         }
 
+        return warning;
+    }
+
+    private async checkRule(
+        rule: ArgumentRule,
+        toolName: string,
+        args: Record<string, unknown>,
+        check: (value: string) => string | null | Promise<string | null>
+    ): Promise<PolicyResult | null> {
+        const values = this.values(args, rule.argument);
+        if (values === null) return this.violation(rule, toolName, "is not a string or list of strings");
+        if (rule.required && values.length === 0) return this.violation(rule, toolName, "is required but missing");
+        for (const value of values) {
+            const problem = await check(value);
+            if (problem) return this.violation(rule, toolName, problem);
+        }
         return null;
     }
 
@@ -119,13 +125,13 @@ export class ArgumentRulesPolicy implements Policy {
         return null;
     }
 
-    private async checkUrl(compiled: CompiledUrlRule, value: string): Promise<string | null> {
+    private async checkUrl(compiled: CompiledUrlRule, value: string, dnsDeadline: number): Promise<string | null> {
         const { rule } = compiled;
         const c = canonicalizeUrl(value);
         if (!c.ok) return `is not an acceptable URL (${c.reason})`;
 
         const scheme = c.url.protocol.replace(/:$/, "");
-        if (compiled.schemes && !compiled.schemes.has(scheme)) return `uses scheme '${scheme}', which is not allowed`;
+        if (!compiled.schemes.has(scheme)) return `uses scheme '${scheme}', which is not allowed`;
         if (rule.deny_credentials && c.hasCredentials) return "embeds credentials (user:password@host)";
         if (rule.denied_hosts?.some(p => hostMatches(c.host, p))) return `targets denied host '${c.host}'`;
         if (rule.allowed_hosts && !rule.allowed_hosts.some(p => hostMatches(c.host, p))) {
@@ -133,7 +139,7 @@ export class ArgumentRulesPolicy implements Policy {
         }
         if (rule.block_private_networks) {
             if (isPrivateHost(c.host)) return `targets private or internal address '${c.host}'`;
-            if (rule.resolve_dns && await resolvesToPrivate(c.host, this.opts.lookup)) {
+            if (rule.resolve_dns && await resolvesToPrivate(c.host, this.opts.lookup, Math.max(0, dnsDeadline - Date.now()))) {
                 return `host '${c.host}' resolves to a private or internal address (or does not resolve)`;
             }
         }

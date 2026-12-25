@@ -15,9 +15,15 @@ export type CanonicalUrl =
 
 export function canonicalizeUrl(input: string): CanonicalUrl {
     if (typeof input !== "string" || input.trim() === "") return { ok: false, reason: "empty URL" };
+    const text = input.trim();
+    // Parsers disagree about these, so the server could contact a different host than the one checked:
+    // "http://good.com\\@evil.com/" is good.com to browsers and evil.com to Python.
+    if (/[\u0000-\u001f\u007f]/.test(text) || text.split(/[?#]/, 1)[0].includes("\\")) {
+        return { ok: false, reason: "ambiguous URL (backslash or control character)" };
+    }
     let url: URL;
     try {
-        url = new URL(input.trim());
+        url = new URL(text);
     } catch {
         return { ok: false, reason: "not a valid absolute URL" };
     }
@@ -37,7 +43,7 @@ export function hostMatches(host: string, pattern: string): boolean {
     return host === p;
 }
 
-const PRIVATE_HOSTNAMES = [/^localhost$/, /\.localhost$/, /\.local$/, /\.internal$/, /^metadata\.google\.internal$/];
+const PRIVATE_SUFFIX = /\.(?:localhost|local|internal|intranet|lan|home|corp|svc|home\.arpa)$/;
 
 function ipv4ToInt(ip: string): number {
     return ip.split(".").reduce((acc, part) => (acc << 8) + Number(part), 0) >>> 0;
@@ -91,37 +97,55 @@ function isPrivateIPv6(ip: string): boolean {
     if (allZeroBefore(7) && g[7] === 1) return true;               // ::1
     if ((g[0] & 0xfe00) === 0xfc00) return true;                   // fc00::/7 unique local
     if ((g[0] & 0xffc0) === 0xfe80) return true;                   // fe80::/10 link-local
+    if ((g[0] & 0xffc0) === 0xfec0) return true;                   // fec0::/10 site-local (deprecated)
+    if (g[0] === 0x64 && g[1] === 0xff9b && g[2] === 1) return true; // 64:ff9b:1::/48 local-use NAT64
+    if (g[0] === 0x2001 && g[1] === 0) return true;                // 2001::/32 Teredo tunnels
     if ((g[0] & 0xff00) === 0xff00) return true;                   // multicast
     const embedded = (hi: number, lo: number) => `${hi >>> 8}.${hi & 0xff}.${lo >>> 8}.${lo & 0xff}`;
     if (allZeroBefore(5) && g[5] === 0xffff) return isPrivateIPv4(embedded(g[6], g[7]));   // ::ffff:a.b.c.d
+    if (allZeroBefore(4) && g[4] === 0xffff && g[5] === 0) return isPrivateIPv4(embedded(g[6], g[7])); // ::ffff:0:a.b.c.d
+    if (g[0] === 0x2002) return isPrivateIPv4(embedded(g[1], g[2]));                       // 6to4
     if (allZeroBefore(6)) return isPrivateIPv4(embedded(g[6], g[7]));                      // ::a.b.c.d (deprecated)
     if (g[0] === 0x64 && g[1] === 0xff9b && g.slice(2, 6).every(x => x === 0)) return isPrivateIPv4(embedded(g[6], g[7])); // NAT64
     return false;
 }
 
-/** True for loopback, private, link-local (incl. cloud metadata), and other non-public addresses or names. */
+/**
+ * True for loopback, private, link-local (incl. cloud metadata), and other non-public addresses
+ * or names. A name without a dot ("redis") only resolves on an internal network, and an empty
+ * host (file: URLs) means the local machine.
+ */
 export function isPrivateHost(host: string): boolean {
     const kind = isIP(host);
     if (kind === 4) return isPrivateIPv4(host);
     if (kind === 6) return isPrivateIPv6(host);
-    return PRIVATE_HOSTNAMES.some(re => re.test(host));
+    return !host.includes(".") || PRIVATE_SUFFIX.test(host);
 }
 
 export type Lookup = (host: string) => Promise<Array<{ address: string }>>;
+
+/** A name server that never answers must not stall the session. */
+export const DNS_TIMEOUT_MS = 2000;
 
 const systemLookup: Lookup = host => dns.lookup(host, { all: true, verbatim: true });
 
 /**
  * Resolve a hostname and report whether any address is private (catches public names that point
- * at internal addresses). A name that cannot be resolved counts as private: fail closed.
+ * at internal addresses). A name that cannot be resolved in time counts as private: fail closed.
  * The server resolves again later, so DNS rebinding between the two lookups is not prevented.
  */
-export async function resolvesToPrivate(host: string, lookup: Lookup = systemLookup): Promise<boolean> {
+export async function resolvesToPrivate(host: string, lookup: Lookup = systemLookup, timeoutMs: number = DNS_TIMEOUT_MS): Promise<boolean> {
     if (isIP(host)) return isPrivateHost(host);
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("DNS timeout")), timeoutMs);
+    });
     try {
-        const addresses = await lookup(host);
+        const addresses = await Promise.race([lookup(host), timeout]);
         return addresses.length === 0 || addresses.some(a => isPrivateHost(a.address));
     } catch {
         return true;
+    } finally {
+        clearTimeout(timer);
     }
 }

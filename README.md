@@ -71,8 +71,8 @@ The demonstration uses recorded output from the actual proxy.
 | Scripted security scenarios blocked | **18/21** |
 | Allow-list and regex baseline | 2/21 |
 | Benign scenarios incorrectly blocked | **0/10** |
-| Median proxy processing time | **102.5 µs** |
-| P99 proxy processing time | **298.8 µs** |
+| Median proxy processing time | **114.7 µs** |
+| P99 proxy processing time | **336.9 µs** |
 | Data-flow processing | Rolling hashes and winnowing fingerprints |
 | Integration | CLI proxy and TypeScript library |
 | Distribution | Published npm package |
@@ -451,7 +451,11 @@ security:
 ```
 
 URL rules parse structured URLs and can restrict access to private,
-loopback, link-local, and metadata destinations.
+loopback, link-local, and metadata destinations. Without
+`allowed_schemes`, only `http` and `https` are accepted.
+
+Path and URL rules skip a call that leaves the argument out. Add
+`required: true` to refuse it instead.
 
 ### Rate limiting
 
@@ -599,22 +603,22 @@ and downstream tool execution time.
 
 | Configuration | P50 | P95 | P99 |
 |---|---:|---:|---:|
-| No policy | 12.7 µs | 29.5 µs | 49.9 µs |
-| **AgentBrake** | **102.5 µs** | **136.9 µs** | **298.8 µs** |
+| No policy | 15.5 µs | 31.9 µs | 67.8 µs |
+| **AgentBrake** | **114.7 µs** | **159.7 µs** | **336.9 µs** |
 
 The full benchmark policy configuration processed a 1 KiB call in
-approximately **0.10 ms at p50** and **0.30 ms at p99**.
+approximately **0.11 ms at p50** and **0.34 ms at p99**.
 
 ### Data-flow matching performance
 
 Flow checks were evaluated against 256 KiB of protected text,
-represented by 42,203 fingerprints.
+represented by 42,476 fingerprints.
 
 | Outgoing payload | Median processing time |
 |---|---:|
-| 1 KiB | 0.182 ms |
-| 10 KiB | 1.724 ms |
-| 100 KiB | 12.169 ms |
+| 1 KiB | 0.426 ms |
+| 10 KiB | 1.92 ms |
+| 100 KiB | 13.024 ms |
 
 Processing time increases with payload size. Memory and input
 limits bound the amount of work performed by the flow tracker.
@@ -728,7 +732,9 @@ through policy enforcement at the MCP boundary.
 - Policy evaluation errors block the affected call.
 - Malformed and oversized client messages are rejected.
 - JSON-RPC batch requests are rejected.
-- Sensitive tool arguments and results are excluded from proxy logs.
+- Logs never contain whole arguments or results. A refusal names the path
+  or host that broke a rule, so the reason is clear.
+- A policy that takes longer than 10 seconds to decide refuses the call.
 - AgentBrake-specific environment variables are removed before the
   downstream server starts.
 - Security decisions are recorded as structured JSON logs on stderr.
@@ -739,7 +745,7 @@ through policy enforcement at the MCP boundary.
 |---|---|
 | Process isolation | AgentBrake does not sandbox downstream tools |
 | Transport | Enforcement currently covers stdio MCP connections |
-| Protocol coverage | Policy enforcement focuses on `tools/call` |
+| Protocol coverage | Policy enforcement focuses on `tools/call`; task-augmented calls are refused |
 | Session scope | Flow history applies to a single proxy session |
 | Content matching | Fingerprints identify shared content rather than semantic equivalence |
 | False positives | Shared boilerplate may match protected content |

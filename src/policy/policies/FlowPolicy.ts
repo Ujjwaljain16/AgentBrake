@@ -1,9 +1,8 @@
-import { CallToolRequest } from "@modelcontextprotocol/sdk/types.js";
-import { AgentRuntimeState, Policy, PolicyResult, ToolOutcome } from "../types.js";
+import { CallToolRequest, AgentRuntimeState, Policy, PolicyResult, ToolOutcome, toolSet } from "../types.js";
 import { FlowConfig, FlowSchema, ViolationAction } from "../../config/schema.js";
 import { TaintStore, SourceRecord, FlowLabel, LeakMatch, resultText, argumentText } from "../../flow/taint.js";
 import { findSecrets } from "../../flow/secrets.js";
-import { canonicalizePath, isWithin, PathOptions, Platform } from "../semantic/paths.js";
+import { canonicalizePath, canonicalizeRoots, isWithin, PathOptions, Platform } from "../semantic/paths.js";
 import { Logger } from "../../monitor/logger.js";
 
 interface CompiledSource {
@@ -15,6 +14,13 @@ interface CompiledSource {
 export interface FlowPolicyOptions {
     platform?: Platform;
     homeDir?: string;
+}
+
+/** Whole text blocks that may be too short to fingerprint, such as a file holding one password. */
+function shortTextBlocks(result: unknown): string[] {
+    const content = (result as { content?: unknown } | null | undefined)?.content;
+    if (!Array.isArray(content)) return [];
+    return content.map(item => item?.text).filter((t): t is string => typeof t === "string" && t.length <= 256);
 }
 
 /**
@@ -38,8 +44,8 @@ export class FlowPolicy implements Policy {
     private exempt: Set<string>;
     private untrustedFrom: string | null = null;
     private protectedSeen: SourceRecord | null = null;
-    /** A protected result too large to fingerprint completely: every sink is refused (fail closed). */
-    private opaque: SourceRecord | null = null;
+    /** Set once some protected data can no longer be recognised: every sink is refused (fail closed). */
+    private opaque: { source: SourceRecord; why: string } | null = null;
 
     constructor(config: Partial<FlowConfig> | FlowConfig, opts: FlowPolicyOptions = {}) {
         this.config = FlowSchema.parse(config);
@@ -51,7 +57,7 @@ export class FlowPolicy implements Policy {
         this.sinks = this.config.sinks === "*" ? "*" : new Set(this.config.sinks);
         this.exempt = new Set(this.config.exempt_sinks);
         this.sources = this.config.sources.map(source => {
-            const tools = new Set(Array.isArray(source.tool) ? source.tool : [source.tool]);
+            const tools = toolSet(source.tool);
             if (!source.paths) return { tools, label: source.label };
             const options: PathOptions = {
                 platform: opts.platform,
@@ -59,11 +65,7 @@ export class FlowPolicy implements Policy {
                 baseDir: source.paths.base_dir,
                 caseInsensitive: source.paths.case_insensitive
             };
-            const roots = source.paths.within.map(dir => {
-                const c = canonicalizePath(dir, options);
-                if (!c.ok) throw new Error(`Invalid directory '${dir}' in flow source: ${c.reason}`);
-                return c.path;
-            });
+            const roots = canonicalizeRoots(source.paths.within, options, "flow source");
             return { tools, label: source.label, paths: { argument: source.paths.argument, roots, options } };
         });
     }
@@ -78,9 +80,10 @@ export class FlowPolicy implements Policy {
         }
 
         if (this.opaque) {
-            return this.result(this.config.on_leak, `Tool '${toolName}' refused: the session read a ${this.opaque.label} result from '${this.opaque.tool}' (source #${this.opaque.id}) that was too large to fingerprint completely.`);
+            return this.result(this.config.on_leak, `Tool '${toolName}' refused: the session read a ${this.opaque.source.label} result from '${this.opaque.source.tool}' (source #${this.opaque.source.id}) that ${this.opaque.why}.`);
         }
 
+        let warning: PolicyResult | null = null;
         const match = this.store.check(text);
         if (match) {
             Logger.logEvent("FLOW_LEAK", {
@@ -92,22 +95,25 @@ export class FlowPolicy implements Policy {
                 via: match.via,
                 hits: match.hits
             });
-            return this.result(this.config.on_leak, this.describe(toolName, match));
+            const leak = this.result(this.config.on_leak, this.describe(toolName, match));
+            if (leak && leak.action !== "warn") return leak;
+            warning = leak;
         }
 
-        if (this.config.lethal_trifecta !== "allow" && this.untrustedFrom && this.protectedSeen) {
+        if (this.config.lethal_trifecta !== "allow" && !(warning && this.config.lethal_trifecta === "warn") && this.untrustedFrom && this.protectedSeen) {
             return this.result(this.config.lethal_trifecta,
                 `Tool '${toolName}' can send data out after the session read ${this.protectedSeen.label} data from '${this.protectedSeen.tool}' and took in untrusted content from '${this.untrustedFrom}' (lethal trifecta).`);
         }
 
-        return null;
+        return warning;
     }
 
     observeResult(outcome: ToolOutcome): void {
-        if (outcome.result === undefined) return;
+        const { text, truncated } = resultText(outcome.result ?? outcome.error, this.config.max_source_chars);
+        if (text.length === 0 && !truncated) return;
         const labels = this.labelsFor(outcome);
-        const { text, truncated } = resultText(outcome.result, this.config.max_source_chars);
-        if (text.length === 0) return;
+        const evictedBefore = this.store.stats().evictedSources;
+        let configured: SourceRecord | null = null;
 
         for (const label of labels) {
             if (label === "untrusted") {
@@ -116,8 +122,12 @@ export class FlowPolicy implements Policy {
             }
             const source = this.store.addSource(outcome.toolName, label, "configured source");
             const added = this.store.addText(source, text);
+            if (outcome.success) {
+                for (const short of shortTextBlocks(outcome.result)) this.store.addLiteral(source, short);
+            }
+            configured ??= source;
             this.protectedSeen ??= source;
-            if (truncated) this.opaque ??= source;
+            if (truncated) this.opaque ??= { source, why: "was too large to fingerprint completely" };
             Logger.logEvent("FLOW_SOURCE", { source: source.id, tool: outcome.toolName, label, fingerprints: added, truncated });
         }
 
@@ -125,11 +135,17 @@ export class FlowPolicy implements Policy {
             const findings = findSecrets(text);
             if (findings.length > 0) {
                 const kinds = [...new Set(findings.map(f => f.kind))];
-                const source = this.store.addSource(outcome.toolName, "secret", `detected ${kinds.join(", ")}`);
+                const source = configured ?? this.store.addSource(outcome.toolName, "secret", `detected ${kinds.join(", ")}`);
                 for (const finding of findings) this.store.addLiteral(source, finding.value);
-                this.protectedSeen ??= source;
+                // A key on a public page is not the user's data, so it does not arm the trifecta.
+                if (!labels.includes("untrusted")) this.protectedSeen ??= source;
                 Logger.logEvent("FLOW_SOURCE", { source: source.id, tool: outcome.toolName, label: "secret", detected: kinds, count: findings.length });
             }
+        }
+
+        if (this.store.stats().evictedSources > evictedBefore && this.protectedSeen) {
+            this.opaque ??= { source: this.protectedSeen, why: "was dropped to stay within max_fingerprints" };
+            Logger.logEvent("FLOW_EVICTED", { ...this.store.stats() });
         }
     }
 
@@ -139,7 +155,7 @@ export class FlowPolicy implements Policy {
             ...this.store.stats(),
             untrustedFrom: this.untrustedFrom,
             protectedSeen: this.protectedSeen?.id ?? null,
-            opaque: this.opaque?.id ?? null
+            opaque: this.opaque?.source.id ?? null
         };
     }
 
@@ -171,7 +187,7 @@ export class FlowPolicy implements Policy {
     private describe(toolName: string, match: LeakMatch): string {
         const how = match.via === "plain" ? "" : ` after ${match.via} decoding`;
         const what = match.kind === "literal" ? "a detected credential" : `${match.hits} fingerprint${match.hits === 1 ? "" : "s"}`;
-        return `Tool '${toolName}' would send ${match.source.label} data first returned by '${match.source.tool}' (source #${match.source.id}, ${match.source.origin}); matched ${what}${how}.`;
+        return `Tool '${toolName}' would send ${match.source.label} data returned by '${match.source.tool}' (source #${match.source.id}, ${match.source.origin}); matched ${what}${how}.`;
     }
 
     private result(action: ViolationAction | "allow", reason: string): PolicyResult | null {

@@ -10,7 +10,7 @@ import { ApprovalPolicy } from "../src/policy/policies/ApprovalPolicy";
 import { MaxRuntimePolicy } from "../src/policy/policies/MaxRuntimePolicy";
 import { CircuitBreakerPolicy } from "../src/policy/policies/CircuitBreakerPolicy";
 import { GranularAccessPolicy } from "../src/policy/policies/GranularAccessPolicy";
-import { RuntimeMonitor, MAX_HISTORY } from "../src/monitor/tracker";
+import { RuntimeMonitor } from "../src/monitor/tracker";
 import { canonicalJson, toolCallRequest, Policy } from "../src/policy/types";
 import { ConfigLoader, ignoredSettings } from "../src/config/loader";
 import { buildPolicies } from "../src/proxy/build";
@@ -105,11 +105,11 @@ describe("decision traces and bounded state", () => {
         expect(h.proxy.getStats().block).toBe(300);
     });
 
-    it("keeps at most MAX_HISTORY decisions in memory", () => {
+    it("counts decisions without keeping them", () => {
         const monitor = new RuntimeMonitor();
-        for (let i = 0; i < MAX_HISTORY + 50; i++) monitor.logAction("BLOCK", "P");
-        expect(monitor.getHistory()).toHaveLength(MAX_HISTORY);
-        expect(monitor.getState().decisions).toBe(MAX_HISTORY + 50);
+        for (let i = 0; i < 500; i++) monitor.logAction("BLOCK");
+        expect(monitor.getState().decisions).toBe(500);
+        expect(monitor.getStats()).toEqual({ forwarded: 0, block: 500 });
     });
 });
 

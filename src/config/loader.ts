@@ -3,6 +3,7 @@ import * as path from "path";
 import * as yaml from "yaml";
 import { AgentBrakeConfigSchema, AgentBrakeConfig } from "./schema.js";
 import { Logger } from "../monitor/logger.js";
+import { DEFAULT_MAX_TOOL_CALLS } from "../policy/policies/MaxToolCallsPolicy.js";
 
 export class ConfigError extends Error {
     constructor(message: string) {
@@ -31,7 +32,7 @@ export function defaultConfig(): AgentBrakeConfig {
                 on_violation: "block",
                 max_retries: 3
             },
-            limits: {},
+            limits: { max_tool_calls: DEFAULT_MAX_TOOL_CALLS },
             security: {}
         }
     };
@@ -47,8 +48,8 @@ export class ConfigLoader {
      * built-in defaults is AGENT_BRAKE_ALLOW_INVALID_CONFIG=1 (see bootstrap).
      * If no file is found at all in the default locations, built-in defaults are returned.
      */
-    static load(configPath?: string): AgentBrakeConfig {
-        const explicit = configPath || process.env.AGENT_BRAKE_CONFIG || "";
+    static load(configPath?: string, env: NodeJS.ProcessEnv = process.env): AgentBrakeConfig {
+        const explicit = configPath || env.AGENT_BRAKE_CONFIG || "";
 
         if (explicit) {
             if (!fs.existsSync(explicit)) {

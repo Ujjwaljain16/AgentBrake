@@ -1,5 +1,4 @@
-import { CallToolRequest } from "@modelcontextprotocol/sdk/types.js";
-import { AgentRuntimeState, Policy, PolicyResult, canonicalJson } from "../types.js";
+import { CallToolRequest, AgentRuntimeState, Policy, PolicyResult, canonicalJson } from "../types.js";
 
 /**
  * Human-in-the-Loop Approval Policy (EXPERIMENTAL / incomplete).

@@ -87,10 +87,9 @@ describe("decoders", () => {
         expect(views.some(v => v.via === via && normalize(v.text).includes(normalize(secret)))).toBe(true);
     });
 
-    it("bounds total decoded output", () => {
+    it("refuses to go past the decoded output limit", () => {
         const huge = Buffer.from("x".repeat(100_000)).toString("base64").repeat(3);
-        const views = decodedViews(huge, { maxDepth: 2, maxTotalChars: 50_000 });
-        expect(views.slice(1).reduce((n, v) => n + v.text.length, 0)).toBeLessThanOrEqual(50_000);
+        expect(() => decodedViews(huge, { maxDepth: 2, maxTotalChars: 50_000 })).toThrow(/budget/);
         expect(vias("plain text only")).toEqual(["plain", "reversed"]);
     });
 });

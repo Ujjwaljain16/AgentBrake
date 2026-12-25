@@ -1,6 +1,6 @@
-import { EventEmitter } from "events";
 import { PassThrough } from "stream";
-import { BrakeProxy } from "../src/proxy/interceptor";
+import { startMemoryProxy } from "../bench/memoryProxy";
+import { BrakeProxy, BrakeProxyOptions } from "../src/proxy/interceptor";
 import { Policy } from "../src/policy/types";
 
 export const settle = (ms = 5) => new Promise(resolve => setTimeout(resolve, ms));
@@ -18,41 +18,17 @@ export interface Harness {
 }
 
 /** A BrakeProxy wired to in-memory streams and a fake child process. */
-export function createHarness(policies: Policy[], options: { maxMessageBytes?: number; now?: () => number } = {}): Harness {
-    const input = new PassThrough();
-    const output = new PassThrough();
-    const child: any = new EventEmitter();
-    child.stdin = new PassThrough();
-    child.stdout = new PassThrough();
-    child.kill = jest.fn();
-
+export function createHarness(policies: Policy[], options: BrakeProxyOptions = {}): Harness {
     const toServer: string[] = [];
     const toClient: string[] = [];
-    let serverBuf = "";
-    let clientBuf = "";
-    child.stdin.on("data", (d: Buffer) => {
-        serverBuf += d.toString();
-        const parts = serverBuf.split("\n");
-        serverBuf = parts.pop() as string;
-        toServer.push(...parts);
-    });
-    output.on("data", (d: Buffer) => {
-        clientBuf += d.toString();
-        const parts = clientBuf.split("\n");
-        clientBuf = parts.pop() as string;
-        toClient.push(...parts);
-    });
-
     const exit = jest.fn();
-    const proxy = new BrakeProxy("fake", [], policies, {
-        input,
-        output,
-        spawnFn: () => child,
-        exit,
-        maxMessageBytes: options.maxMessageBytes,
-        now: options.now
-    });
-    proxy.start();
+    const { proxy, input, child } = startMemoryProxy(
+        policies,
+        line => toServer.push(line),
+        line => toClient.push(line),
+        { ...options, exit }
+    );
+    jest.spyOn(child, "kill");
 
     return {
         proxy,

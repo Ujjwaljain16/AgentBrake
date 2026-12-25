@@ -10,9 +10,7 @@
  */
 import * as fs from "fs";
 import * as path from "path";
-import { EventEmitter } from "events";
-import { PassThrough } from "stream";
-import { BrakeProxy } from "../src/proxy/interceptor.js";
+import { startMemoryProxy } from "./memoryProxy.js";
 import { Policy } from "../src/policy/types.js";
 import { ConfigLoader } from "../src/config/loader.js";
 import { buildPolicies } from "../src/proxy/build.js";
@@ -28,33 +26,15 @@ function percentile(sorted: number[], p: number): number {
 }
 
 async function roundTrips(policies: Policy[], warmup: number, n: number, args: Record<string, unknown>): Promise<number[]> {
-    const input = new PassThrough();
-    const output = new PassThrough();
-    const child: any = new EventEmitter();
-    child.stdin = new PassThrough();
-    child.stdout = new PassThrough();
-    child.kill = () => undefined;
-
-    let serverBuf = "";
-    child.stdin.on("data", (d: Buffer) => {
-        serverBuf += d.toString();
-        const lines = serverBuf.split("\n");
-        serverBuf = lines.pop() as string;
-        for (const line of lines) {
-            const msg = JSON.parse(line);
-            child.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: callTool(msg.params.name, msg.params.arguments) }) + "\n");
-        }
-    });
     let resolveNext: (() => void) | null = null;
-    let clientBuf = "";
-    output.on("data", (d: Buffer) => {
-        clientBuf += d.toString();
-        const lines = clientBuf.split("\n");
-        clientBuf = lines.pop() as string;
-        for (let i = 0; i < lines.length; i++) resolveNext?.();
-    });
-
-    new BrakeProxy("mock", [], policies, { input, output, spawnFn: () => child, exit: () => undefined }).start();
+    const { input } = startMemoryProxy(
+        policies,
+        (line, reply) => {
+            const msg = JSON.parse(line);
+            reply({ jsonrpc: "2.0", id: msg.id, result: callTool(msg.params.name, msg.params.arguments) });
+        },
+        () => resolveNext?.()
+    );
 
     const send = (id: number, name: string, a: Record<string, unknown>) => new Promise<void>(resolve => {
         resolveNext = resolve;

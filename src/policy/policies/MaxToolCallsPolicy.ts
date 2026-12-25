@@ -1,5 +1,7 @@
-import { CallToolRequest } from "@modelcontextprotocol/sdk/types.js";
-import { AgentRuntimeState, Policy, PolicyResult } from "../types.js";
+import { CallToolRequest, AgentRuntimeState, Policy, PolicyResult } from "../types.js";
+
+/** Cap used when nothing else is configured. */
+export const DEFAULT_MAX_TOOL_CALLS = 10;
 
 export class MaxToolCallsPolicy implements Policy {
     name = "MaxToolCallsPolicy";
@@ -9,7 +11,7 @@ export class MaxToolCallsPolicy implements Policy {
         this.maxCalls = maxCalls;
     }
 
-    async validate(request: CallToolRequest, state: AgentRuntimeState): Promise<PolicyResult | null> {
+    async validate(_request: CallToolRequest, state: AgentRuntimeState): Promise<PolicyResult | null> {
         if (state.toolCallsCount >= this.maxCalls) {
             return {
                 policyName: this.name,

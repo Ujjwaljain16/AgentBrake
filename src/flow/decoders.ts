@@ -11,7 +11,9 @@ export interface DecodedView {
 }
 
 const BASE64_RUN = /[A-Za-z0-9+/_-]{16,}={0,2}/g;
-const HEX_RUN = /(?:[0-9a-fA-F]{2}){8,}/g;
+const HEX_RUN = /[0-9a-fA-F]{16,}/g;
+/** Hex dumps: bytes or byte pairs with separators ("68 65 6c", "68:65:6c", "6865 6c6c"). */
+const SPACED_HEX_RUN = /(?:(?:[0-9a-fA-F]{2}){1,2}[\s:,-]){7,}(?:[0-9a-fA-F]{2}){1,2}/g;
 
 /** Mostly printable text? (Rejects random bytes that happen to decode.) */
 function plausibleText(s: string): boolean {
@@ -19,21 +21,20 @@ function plausibleText(s: string): boolean {
     let printable = 0;
     for (let i = 0; i < s.length; i++) {
         const c = s.charCodeAt(i);
-        if ((c >= 32 && c < 127) || c === 9 || c === 10 || c === 13 || c >= 160) printable++;
+        if ((c >= 32 && c < 127) || c === 9 || c === 10 || c === 13 || (c >= 160 && c !== 0xfffd)) printable++;
     }
-    return printable / s.length >= 0.85;
+    return printable / s.length >= 0.6;
 }
 
-function decodeBase64(run: string): string | null {
+export function decodeBase64(run: string): string | null {
     const clean = run.replace(/=+$/, "");
-    if (clean.length % 4 === 1) return null;
     const bytes = Buffer.from(clean.replace(/-/g, "+").replace(/_/g, "/"), "base64");
     const text = bytes.toString("utf8");
     return plausibleText(text) ? text : null;
 }
 
 function decodeHex(run: string): string | null {
-    const text = Buffer.from(run, "hex").toString("utf8");
+    const text = Buffer.from(run.slice(0, run.length & ~1), "hex").toString("utf8");
     return plausibleText(text) ? text : null;
 }
 
@@ -63,7 +64,9 @@ export function decodedViews(text: string, limits: DecodeLimits = DEFAULT_DECODE
     const seen = new Set<string>([text]);
 
     const add = (via: string, decoded: string | null) => {
-        if (decoded === null || decoded.length < 8 || seen.has(decoded) || decoded.length > budget) return false;
+        if (decoded === null || decoded.length < 8 || seen.has(decoded)) return false;
+        // Skipping a view would let decoys hide a payload, so the call is refused instead.
+        if (decoded.length > budget) throw new Error("decoded arguments exceed the inspection budget");
         budget -= decoded.length;
         seen.add(decoded);
         views.push({ via, text: decoded });
@@ -75,13 +78,19 @@ export function decodedViews(text: string, limits: DecodeLimits = DEFAULT_DECODE
         const next: DecodedView[] = [];
         for (const view of frontier) {
             const prefix = view.via === "plain" ? "" : `${view.via}>`;
-            for (const [name, re, decode] of [
-                ["base64", BASE64_RUN, decodeBase64],
-                ["hex", HEX_RUN, decodeHex]
+            for (const [name, re, decode, group] of [
+                ["base64", BASE64_RUN, decodeBase64, 4],
+                ["hex", HEX_RUN, decodeHex, 2]
             ] as const) {
                 for (const match of view.text.match(re) ?? []) {
-                    if (add(`${prefix}${name}`, decode(match))) next.push(views[views.length - 1]);
+                    // A URL path or prefix touching the payload shifts it, so try every alignment.
+                    for (let offset = 0; offset < group; offset++) {
+                        if (add(`${prefix}${name}`, decode(match.slice(offset)))) next.push(views[views.length - 1]);
+                    }
                 }
+            }
+            for (const match of view.text.match(SPACED_HEX_RUN) ?? []) {
+                if (add(`${prefix}hex`, decodeHex(match.replace(/[^0-9a-fA-F]/g, "")))) next.push(views[views.length - 1]);
             }
             if (add(`${prefix}percent`, decodePercent(view.text))) next.push(views[views.length - 1]);
         }

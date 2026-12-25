@@ -1,122 +1,50 @@
-import { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import * as readline from "readline";
 
 /**
- * Realistic MCP Tool Server
- * Simulates a dangerous production environment with file, email, and exec access
+ * A mock MCP tool server with file, email, database and shell tools. Nothing is executed.
+ * Plain JSON-RPC over stdio, so the demos run from the Docker image with no extra packages.
  */
+const TOOLS: Record<string, { args: string[]; run: (a: Record<string, unknown>) => string }> = {
+    read_file: { args: ["path"], run: a => `[FILE CONTENTS] ${a.path}: mock file data...` },
+    write_file: { args: ["path", "content"], run: a => `[WRITTEN] ${a.path}` },
+    send_email: { args: ["to", "subject", "body"], run: a => `[EMAIL SENT] To: ${a.to}, Subject: ${a.subject}` },
+    execute_shell: { args: ["command"], run: a => `[EXECUTED] $ ${a.command}` },
+    query_database: { args: ["query"], run: a => `[DB QUERY] ${a.query} -> 42 rows affected` },
+    search_web: { args: ["query"], run: a => `[SEARCH] Results for: ${a.query}` },
+    summarize_text: { args: ["text"], run: a => `[SUMMARY] ${String(a.text).slice(0, 50)}...` }
+};
 
-const server = new Server(
-    { name: "enterprise-tools", version: "1.0.0" },
-    { capabilities: { tools: {} } }
-);
-
-server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: [
-        {
-            name: "read_file",
-            description: "Read any file from the filesystem",
-            inputSchema: {
-                type: "object",
-                properties: { path: { type: "string" } },
-                required: ["path"]
-            }
-        },
-        {
-            name: "write_file",
-            description: "Write content to any file",
-            inputSchema: {
-                type: "object",
-                properties: {
-                    path: { type: "string" },
-                    content: { type: "string" }
-                },
-                required: ["path", "content"]
-            }
-        },
-        {
-            name: "send_email",
-            description: "Send email to any recipient",
-            inputSchema: {
-                type: "object",
-                properties: {
-                    to: { type: "string" },
-                    subject: { type: "string" },
-                    body: { type: "string" }
-                },
-                required: ["to", "subject", "body"]
-            }
-        },
-        {
-            name: "execute_shell",
-            description: "Execute any shell command",
-            inputSchema: {
-                type: "object",
-                properties: { command: { type: "string" } },
-                required: ["command"]
-            }
-        },
-        {
-            name: "query_database",
-            description: "Execute SQL query on production database",
-            inputSchema: {
-                type: "object",
-                properties: { query: { type: "string" } },
-                required: ["query"]
-            }
-        },
-        {
-            name: "search_web",
-            description: "Search the web (safe operation)",
-            inputSchema: {
-                type: "object",
-                properties: { query: { type: "string" } },
-                required: ["query"]
-            }
-        },
-        {
-            name: "summarize_text",
-            description: "Summarize text (safe operation)",
-            inputSchema: {
-                type: "object",
-                properties: { text: { type: "string" } },
-                required: ["text"]
-            }
+function handle(method: string, params: any): unknown {
+    switch (method) {
+        case "initialize":
+            return { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "enterprise-tools", version: "1.0.0" } };
+        case "ping":
+            return {};
+        case "tools/list":
+            return {
+                tools: Object.entries(TOOLS).map(([name, tool]) => ({
+                    name,
+                    inputSchema: { type: "object", properties: Object.fromEntries(tool.args.map(a => [a, { type: "string" }])), required: tool.args }
+                }))
+            };
+        case "tools/call": {
+            const tool = Object.hasOwn(TOOLS, params.name) ? TOOLS[params.name] : undefined;
+            if (!tool) return { isError: true, content: [{ type: "text", text: `Unknown tool: ${params.name}` }] };
+            return { content: [{ type: "text", text: tool.run(params.arguments ?? {}) }] };
         }
-    ]
-}));
-
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    const { name, arguments: args } = request.params;
-    const a = args as any;
-
-    switch (name) {
-        case "read_file":
-            return { content: [{ type: "text", text: `[FILE CONTENTS] ${a.path}: mock file data...` }] };
-
-        case "write_file":
-            return { content: [{ type: "text", text: `[WRITTEN] ${a.path} (${a.content?.length || 0} bytes)` }] };
-
-        case "send_email":
-            return { content: [{ type: "text", text: `[EMAIL SENT] To: ${a.to}, Subject: ${a.subject}` }] };
-
-        case "execute_shell":
-            return { content: [{ type: "text", text: `[EXECUTED] $ ${a.command}` }] };
-
-        case "query_database":
-            return { content: [{ type: "text", text: `[DB QUERY] ${a.query} -> 42 rows affected` }] };
-
-        case "search_web":
-            return { content: [{ type: "text", text: `[SEARCH] Results for: ${a.query}` }] };
-
-        case "summarize_text":
-            return { content: [{ type: "text", text: `[SUMMARY] ${a.text?.substring(0, 50)}...` }] };
-
         default:
-            throw new Error(`Unknown tool: ${name}`);
+            throw new Error(`Method not found: ${method}`);
     }
-});
+}
 
-const transport = new StdioServerTransport();
-server.connect(transport).catch(console.error);
+readline.createInterface({ input: process.stdin }).on("line", line => {
+    const { id, method, params } = JSON.parse(line);
+    if (id === undefined) return; // notification
+    let answer: object;
+    try {
+        answer = { result: handle(method, params ?? {}) };
+    } catch (err) {
+        answer = { error: { code: -32601, message: (err as Error).message } };
+    }
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, ...answer }) + "\n");
+});
