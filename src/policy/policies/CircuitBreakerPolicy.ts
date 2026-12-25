@@ -1,5 +1,4 @@
-import { CallToolRequest } from "@modelcontextprotocol/sdk/types.js";
-import { AgentRuntimeState, Policy, PolicyResult, ToolOutcome } from "../types.js";
+import { CallToolRequest, AgentRuntimeState, Policy, PolicyResult, ToolOutcome } from "../types.js";
 
 /**
  * Per-tool circuit breaker driven by real tool outcomes.
@@ -35,10 +34,15 @@ export class CircuitBreakerPolicy implements Policy {
             };
         }
 
-        // Half-open: allow a trial; one more failure reopens the circuit.
-        this.openCircuits.delete(toolName);
+        return null; // half-open: commit() claims the single trial
+    }
+
+    commit(request: CallToolRequest): void {
+        const toolName = request.params.name;
+        if (!this.openCircuits.has(toolName)) return;
+        // Restart the timeout so other calls stay blocked until this trial reports back.
+        this.openCircuits.set(toolName, this.now());
         this.failureCounts.set(toolName, Math.max(0, this.failureThreshold - 1));
-        return null;
     }
 
     observeResult(outcome: ToolOutcome): void {

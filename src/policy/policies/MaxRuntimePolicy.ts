@@ -1,5 +1,4 @@
-import { Policy, AgentRuntimeState, PolicyResult } from "../types.js";
-import { CallToolRequest } from "@modelcontextprotocol/sdk/types.js";
+import { CallToolRequest, Policy, AgentRuntimeState, PolicyResult } from "../types.js";
 
 /**
  * Session runtime limit. The clock starts when the proxy session starts (onSessionStart).

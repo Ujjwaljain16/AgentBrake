@@ -26,7 +26,7 @@ export const DEFAULT_WINNOW: WinnowParams = { k: 16, w: 5 };
 
 /** Lower-case ASCII letters and digits only, after NFKC (folds full-width and other look-alikes). */
 export function normalize(text: string): string {
-    return text.normalize("NFKC").toLowerCase().replace(/[^a-z0-9]+/g, "");
+    return text.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
 }
 
 const B1 = 0x01000193; // FNV prime
@@ -42,7 +42,7 @@ function powMod32(base: number, exp: number): number {
 
 /** Map [a-z0-9] to 1..36 (never 0, so leading characters still change the hash). */
 function code(ch: number): number {
-    return ch >= 97 ? ch - 96 : ch - 47 + 26;
+    return ch;
 }
 
 /** Hash of every k-gram of an already-normalised string, in order. */

@@ -11,13 +11,18 @@ import { fileURLToPath } from "url";
  * only then compared with directory boundaries (never with string prefixes).
  */
 
-export type Platform = "posix" | "win32";
+/** "darwin" is posix with case-insensitive comparison, the macOS file system default. */
+export type Platform = "posix" | "win32" | "darwin";
+
+function hostPlatform(): Platform {
+    return process.platform === "win32" || process.platform === "darwin" ? process.platform : "posix";
+}
 
 export interface PathOptions {
     platform?: Platform;
     /** Directory relative paths are resolved against (the wrapped server's working directory). */
     baseDir?: string;
-    /** Compare case-insensitively (default: true on win32, false on posix). */
+    /** Compare case-insensitively (default: true on win32 and darwin, false on posix). */
     caseInsensitive?: boolean;
     /** Resolve symlinks of the longest existing prefix with realpath (default false). */
     resolveSymlinks?: boolean;
@@ -27,7 +32,7 @@ export interface PathOptions {
 export type CanonicalPath = { ok: true; path: string } | { ok: false; reason: string };
 
 export function canonicalizePath(input: string, options: PathOptions = {}): CanonicalPath {
-    const platform = options.platform ?? (process.platform === "win32" ? "win32" : "posix");
+    const platform = options.platform ?? hostPlatform();
     const impl = platform === "win32" ? path.win32 : path.posix;
 
     if (typeof input !== "string" || input.length === 0) return { ok: false, reason: "empty path" };
@@ -93,12 +98,24 @@ function realpathOfExistingPrefix(p: string, impl: typeof path.posix): string {
 
 /** True if candidate is root itself or inside it (component-wise, not a string prefix). */
 export function isWithin(candidate: string, root: string, options: PathOptions = {}): boolean {
-    const platform = options.platform ?? (process.platform === "win32" ? "win32" : "posix");
+    const platform = options.platform ?? hostPlatform();
     const impl = platform === "win32" ? path.win32 : path.posix;
-    const fold = options.caseInsensitive ?? platform === "win32";
-    const c = fold ? candidate.toLowerCase() : candidate;
-    const r = fold ? root.toLowerCase() : root;
+    const fold = options.caseInsensitive ?? platform !== "posix";
+    // macOS also treats composed and decomposed accents as the same name.
+    const key = (p: string) => (fold ? p.normalize("NFC").toLowerCase() : p);
+    const c = key(candidate);
+    const r = key(root);
     if (c === r) return true;
     const rel = impl.relative(r, c);
-    return rel !== "" && !rel.startsWith("..") && !impl.isAbsolute(rel);
+    // Only a whole ".." component leaves root; "..data" is an ordinary name.
+    return rel !== "" && rel !== ".." && !rel.startsWith(".." + impl.sep) && !impl.isAbsolute(rel);
+}
+
+/** Canonicalise configured directories. Throws if one is unusable, so a bad rule stops startup. */
+export function canonicalizeRoots(dirs: string[], options: PathOptions, where: string): string[] {
+    return dirs.map(dir => {
+        const c = canonicalizePath(dir, options);
+        if (!c.ok) throw new Error(`Invalid directory '${dir}' in ${where}: ${c.reason}`);
+        return c.path;
+    });
 }

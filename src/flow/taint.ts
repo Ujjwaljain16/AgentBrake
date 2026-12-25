@@ -1,5 +1,5 @@
 import { DEFAULT_WINNOW, WinnowParams, kgramHashes, normalize, winnow } from "./fingerprint.js";
-import { decodedViews, DecodeLimits, DEFAULT_DECODE_LIMITS } from "./decoders.js";
+import { decodedViews, decodeBase64, DecodeLimits, DEFAULT_DECODE_LIMITS } from "./decoders.js";
 
 export type FlowLabel = "secret" | "pii" | "internal";
 
@@ -42,8 +42,8 @@ export const DEFAULT_TAINT_OPTIONS: TaintStoreOptions = {
 
 interface StoredSource {
     record: SourceRecord;
-    hashes: number[];
-    literals: string[];
+    hashes: Set<number>;
+    literals: Set<string>;
 }
 
 /**
@@ -57,7 +57,6 @@ export class TaintStore {
     private literalCount = 0;
     private sources = new Map<number, StoredSource>();
     private nextId = 1;
-    private fingerprintCount = 0;
     private evicted = 0;
     readonly options: TaintStoreOptions;
 
@@ -69,26 +68,27 @@ export class TaintStore {
     /** Register a new source; returns its record. */
     addSource(tool: string, label: FlowLabel, origin: string): SourceRecord {
         const record: SourceRecord = { id: this.nextId++, tool, label, origin, at: new Date().toISOString() };
-        this.sources.set(record.id, { record, hashes: [], literals: [] });
+        this.sources.set(record.id, { record, hashes: new Set(), literals: new Set() });
         return record;
     }
 
-    /** Fingerprint text as belonging to a source. Returns the number of fingerprints added. */
+    /**
+     * Fingerprint text as belonging to a source. Returns the number of fingerprints recorded.
+     * Text seen before moves to the new source, so re-reading data keeps it from being evicted.
+     */
     addText(source: SourceRecord, text: string): number {
         const stored = this.sources.get(source.id);
         if (!stored) return 0;
-        const fps = winnow(kgramHashes(normalize(text), this.options.k), this.options.w);
-        let added = 0;
+        const norm = normalize(text);
+        if (norm.length < this.options.k + this.options.w - 1) return this.addLiteral(source, text) ? 1 : 0;
+        const fps = winnow(kgramHashes(norm, this.options.k), this.options.w);
         for (const fp of fps) {
-            if (!this.index.has(fp)) {
-                this.index.set(fp, source.id);
-                stored.hashes.push(fp);
-                added++;
-            }
+            this.release(this.index.get(fp), source.id, owner => owner.hashes.delete(fp));
+            this.index.set(fp, source.id);
+            stored.hashes.add(fp);
         }
-        this.fingerprintCount += added;
         this.evictIfNeeded();
-        return added;
+        return stored.hashes.size;
     }
 
     /**
@@ -104,12 +104,30 @@ export class TaintStore {
 
         let bucket = this.literals.get(norm.length);
         if (!bucket) this.literals.set(norm.length, (bucket = new Map()));
-        if (bucket.has(norm)) return false;
-        if (this.literalCount >= this.options.maxLiterals) return false;
+        const owner = bucket.get(norm);
+        if (owner === undefined) {
+            if (this.literalCount >= this.options.maxLiterals) {
+                if (this.sources.keys().next().value === source.id) {
+                    this.evicted++; // no older source to drop: this value itself goes untracked
+                    return false;
+                }
+                this.evictOldest();
+            }
+            this.literalCount++;
+        }
+        this.release(owner, source.id, previous => previous.literals.delete(norm));
         bucket.set(norm, source.id);
-        stored.literals.push(norm);
-        this.literalCount++;
+        stored.literals.add(norm);
         return true;
+    }
+
+    /** Take an entry away from its previous source, forgetting that source once it is empty. */
+    private release(ownerId: number | undefined, newId: number, remove: (owner: StoredSource) => void): void {
+        if (ownerId === undefined || ownerId === newId) return;
+        const owner = this.sources.get(ownerId);
+        if (!owner) return;
+        remove(owner);
+        if (owner.hashes.size === 0 && owner.literals.size === 0) this.sources.delete(ownerId);
     }
 
     /** The best match of protected data in text, or null. */
@@ -142,30 +160,25 @@ export class TaintStore {
     }
 
     stats(): { sources: number; fingerprints: number; literals: number; evictedSources: number } {
-        return { sources: this.sources.size, fingerprints: this.fingerprintCount, literals: this.literalCount, evictedSources: this.evicted };
+        return { sources: this.sources.size, fingerprints: this.index.size, literals: this.literalCount, evictedSources: this.evicted };
     }
 
     /** Drop whole sources, oldest first, until under the fingerprint cap. */
     private evictIfNeeded(): void {
-        while (this.fingerprintCount > this.options.maxFingerprints && this.sources.size > 1) {
-            const oldestId = this.sources.keys().next().value as number;
-            const oldest = this.sources.get(oldestId)!;
-            for (const h of oldest.hashes) {
-                if (this.index.get(h) === oldestId) this.index.delete(h);
-            }
-            for (const lit of oldest.literals) {
-                const bucket = this.literals.get(lit.length);
-                if (bucket?.get(lit) === oldestId) {
-                    bucket.delete(lit);
-                    this.literalCount--;
-                }
-            }
-            this.fingerprintCount -= oldest.hashes.length;
-            this.sources.delete(oldestId);
-            this.evicted++;
-        }
+        while (this.index.size > this.options.maxFingerprints && this.sources.size > 1) this.evictOldest();
+    }
+
+    private evictOldest(): void {
+        const [oldestId, oldest] = this.sources.entries().next().value as [number, StoredSource];
+        for (const hash of oldest.hashes) this.index.delete(hash);
+        for (const literal of oldest.literals) this.literals.get(literal.length)?.delete(literal);
+        this.literalCount -= oldest.literals.size;
+        this.sources.delete(oldestId);
+        this.evicted++;
     }
 }
+
+const MAX_DEPTH = 256;
 
 /** All human-readable text in an MCP tool result (text content, embedded resources, structured content). */
 export function resultText(result: unknown, maxChars: number): { text: string; truncated: boolean } {
@@ -185,13 +198,24 @@ export function resultText(result: unknown, maxChars: number): { text: string; t
     };
 
     const visit = (value: unknown, depth: number) => {
-        if (truncated || depth > 32) return;
+        if (truncated) return;
+        if (depth > MAX_DEPTH) {
+            truncated = true;
+            return;
+        }
         if (typeof value === "string") push(value);
+        else if (typeof value === "number") push(String(value));
         else if (Array.isArray(value)) value.forEach(v => visit(v, depth + 1));
         else if (value !== null && typeof value === "object") {
             for (const [key, v] of Object.entries(value as Record<string, unknown>)) {
-                // Binary payloads (images, audio, blobs) are not text a model can copy verbatim.
-                if (key === "data" || key === "blob") continue;
+                const media = (value as Record<string, unknown>).type;
+                if (key === "data" && (media === "image" || media === "audio")) continue;
+                if (key === "blob" && typeof v === "string") {
+                    // Embedded files are base64; binary ones decode to nothing readable.
+                    const decoded = decodeBase64(v);
+                    if (decoded !== null) push(decoded);
+                    continue;
+                }
                 visit(v, depth + 1);
             }
         }
@@ -204,7 +228,7 @@ export function resultText(result: unknown, maxChars: number): { text: string; t
 export function argumentText(args: Record<string, unknown>): string {
     const parts: string[] = [];
     const visit = (value: unknown, depth: number) => {
-        if (depth > 32) return;
+        if (depth > MAX_DEPTH) throw new Error("arguments are nested too deeply to check");
         if (typeof value === "string") parts.push(value);
         else if (typeof value === "number" || typeof value === "boolean") parts.push(String(value));
         else if (Array.isArray(value)) value.forEach(v => visit(v, depth + 1));

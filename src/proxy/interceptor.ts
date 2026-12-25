@@ -2,15 +2,20 @@ import { spawn, ChildProcess } from "child_process";
 import { Readable, Writable } from "stream";
 import { RuntimeMonitor } from "../monitor/tracker.js";
 import { Logger } from "../monitor/logger.js";
-import { Policy, PolicyResult, TraceEntry, ToolOutcome, toolCallRequest } from "../policy/types.js";
-import { MaxToolCallsPolicy } from "../policy/policies/MaxToolCallsPolicy.js";
+import { Policy, TraceEntry, toolCallRequest } from "../policy/types.js";
+import { MaxToolCallsPolicy, DEFAULT_MAX_TOOL_CALLS } from "../policy/policies/MaxToolCallsPolicy.js";
 import { LineFramer, FrameEvent } from "./framing.js";
+import { PolicyEngine, Verdict } from "./engine.js";
+import { ResponseTracker, isRequestId } from "./responses.js";
 
 export const DEFAULT_MAX_MESSAGE_BYTES = 10 * 1024 * 1024;
 export const DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
-const MAX_TRACKED_CALLS = 10000;
 /** setTimeout overflows above this many milliseconds (~24.8 days). */
 const MAX_TIMER_MS = 2_147_483_647;
+/** How long a killed session waits for its last reply and the server's shutdown. */
+const KILL_GRACE_MS = 500;
+/** Client messages waiting for a decision before reading is paused. */
+const MAX_QUEUED = 1000;
 
 const TOOL_CALL_METHODS = new Set(["tools/call", "call_tool"]);
 const TOOL_LIST_METHODS = new Set(["tools/list", "list_tools"]);
@@ -24,12 +29,6 @@ const APPROVAL_ERROR = -32001;
 
 type JsonRpcId = string | number | null;
 
-interface Verdict {
-    policyName: string;
-    action: string;
-    reason: string;
-}
-
 export interface BrakeProxyOptions {
     /** Client -> proxy stream (default: process.stdin). */
     input?: Readable;
@@ -41,26 +40,24 @@ export interface BrakeProxyOptions {
     maxMessageBytes?: number;
     /** Max size of one server->client line before it is dropped (default 64 MiB). */
     maxResponseBytes?: number;
+    /** Max time one policy may take to decide before the call is refused (default 10 s). */
+    policyTimeoutMs?: number;
     /** Called instead of process.exit (for tests). */
     exit?: (code: number) => void;
     /** Clock (for tests). */
     now?: () => number;
 }
 
-/** Environment for the wrapped server: everything except AgentBrake's own configuration/secrets. */
+/** Environment for the wrapped server: everything except AgentBrake's own settings. */
 export function childEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-    const out: NodeJS.ProcessEnv = {};
-    for (const [key, value] of Object.entries(env)) {
-        if (/^AGENT_BRAKE_/i.test(key) || key === "WEBHOOK_URL" || key === "SLACK_WEBHOOK_URL") continue;
-        out[key] = value;
-    }
-    return out;
+    return Object.fromEntries(Object.entries(env).filter(([key]) => !/^AGENT_BRAKE_/i.test(key)));
 }
 
 export class BrakeProxy {
     private child: ChildProcess | null = null;
-    private monitor: RuntimeMonitor;
-    private policies: Policy[];
+    private monitor = new RuntimeMonitor();
+    private engine: PolicyEngine;
+    private responses: ResponseTracker;
     private input: Readable;
     private output: Writable;
     private exit: (code: number) => void;
@@ -68,9 +65,9 @@ export class BrakeProxy {
     private clientFramer: LineFramer;
     private serverFramer: LineFramer;
     private queue: Promise<void> = Promise.resolve();
+    private queued = 0;
+    private serverBusy = false;
     private terminating = false;
-    private pendingCalls = new Map<string, { toolName: string; args: Record<string, unknown> }>();
-    private pendingToolLists = new Set<string>();
     private deadlineTimer: NodeJS.Timeout | null = null;
 
     constructor(
@@ -79,8 +76,11 @@ export class BrakeProxy {
         policies: Policy[] = [],
         private options: BrakeProxyOptions = {}
     ) {
-        this.monitor = new RuntimeMonitor();
-        this.policies = policies.length > 0 ? policies : [new MaxToolCallsPolicy(10)];
+        this.engine = new PolicyEngine(
+            policies.length > 0 ? policies : [new MaxToolCallsPolicy(DEFAULT_MAX_TOOL_CALLS)],
+            options.policyTimeoutMs
+        );
+        this.responses = new ResponseTracker(this.engine);
         this.input = options.input ?? process.stdin;
         this.output = options.output ?? process.stdout;
         this.exit = options.exit ?? ((code: number) => process.exit(code));
@@ -95,9 +95,7 @@ export class BrakeProxy {
     }
 
     start(): void {
-        for (const policy of this.policies) {
-            policy.onSessionStart?.();
-        }
+        this.engine.startSession();
 
         // No shell: the target command and args are passed verbatim, never interpreted.
         this.child = this.options.spawnFn
@@ -114,16 +112,27 @@ export class BrakeProxy {
         }
 
         const child = this.child;
+        const childIn = this.child.stdin;
+        const childOut = this.child.stdout;
         this.armDeadline();
 
         child.on("error", (err) => {
             Logger.info("Failed to run target server; exiting.", { error: err.message });
             this.exit(1);
         });
-        child.stdin!.on("error", (err) => {
+        childIn.on("error", (err) => {
             // Child closed its stdin (EPIPE etc.); nothing more can be forwarded.
             Logger.info("Target server stdin error", { error: err.message });
         });
+        childIn.on("drain", () => {
+            this.serverBusy = false;
+            this.updateFlow();
+        });
+        this.output.on("error", (err) => {
+            Logger.info("Client stopped reading; stopping the session.", { error: err.message });
+            this.stop(1);
+        });
+        this.output.on("drain", () => childOut.resume());
 
         this.input.on("data", (data: Buffer | string) => {
             if (this.terminating) return;
@@ -132,20 +141,26 @@ export class BrakeProxy {
             this.enqueue(this.clientFramer.push(data));
         });
 
+        this.input.on("error", (err) => {
+            Logger.info("Client input failed; stopping the session.", { error: err.message });
+            this.stop(1);
+        });
+
         this.input.on("end", () => {
             this.enqueue(this.clientFramer.end());
             this.queue = this.queue.then(() => {
-                child.stdin?.end();
+                childIn.end();
             });
         });
 
-        child.stdout!.on("data", (data: Buffer | string) => {
+        childOut.on("data", (data: Buffer | string) => {
             for (const event of this.serverFramer.push(data)) {
                 this.handleServerEvent(event);
             }
         });
 
         child.on("close", (code) => {
+            if (this.terminating) return; // terminate() picks the exit code
             if (this.deadlineTimer) clearTimeout(this.deadlineTimer);
             for (const event of this.serverFramer.end()) {
                 this.handleServerEvent(event);
@@ -154,23 +169,45 @@ export class BrakeProxy {
         });
     }
 
+    /** Stop the server and exit, without answering anything. Used for signals and a lost client. */
+    stop(code: number): void {
+        this.terminate(code, replied => replied());
+    }
+
     // ---- client -> server ---------------------------------------------------------------
 
     private enqueue(events: FrameEvent[]): void {
         for (const event of events) {
+            this.queued++;
             this.queue = this.queue.then(async () => {
-                if (this.terminating) return;
                 try {
-                    await this.handleClientEvent(event);
+                    if (!this.terminating) await this.handleClientEvent(event);
                 } catch (err) {
-                    // Anything unexpected on the enforcement path fails closed.
-                    Logger.info("Internal error while enforcing policy; message dropped", {
-                        error: err instanceof Error ? err.message : String(err)
-                    });
-                    this.writeError(null, INVALID_REQUEST, "[AgentBrake] BLOCK: internal error while enforcing policy");
+                    this.failClosed(null, err);
+                } finally {
+                    this.queued--;
+                    this.updateFlow();
                 }
             });
         }
+        this.updateFlow();
+    }
+
+    /** Stop reading from the client while the server or the policies cannot keep up. */
+    private updateFlow(): void {
+        const shouldPause = this.serverBusy || this.queued >= MAX_QUEUED;
+        if (shouldPause !== this.input.isPaused()) {
+            if (shouldPause) this.input.pause();
+            else this.input.resume();
+        }
+    }
+
+    /** Anything unexpected on the enforcement path refuses the message. */
+    private failClosed(id: JsonRpcId | undefined, err: unknown): void {
+        Logger.info("Internal error while enforcing policy; message dropped", {
+            error: err instanceof Error ? err.message : String(err)
+        });
+        this.writeError(id, INVALID_REQUEST, "[AgentBrake] BLOCK: internal error while enforcing policy");
     }
 
     private async handleClientEvent(event: FrameEvent): Promise<void> {
@@ -208,12 +245,11 @@ export class BrakeProxy {
 
         const msg = message as Record<string, unknown>;
         const has = (key: string) => Object.prototype.hasOwnProperty.call(msg, key);
-        const id = this.validId(msg.id);
-        const hasId = has("id");
+        const id = isRequestId(msg.id) ? msg.id : null;
 
         if (msg.method === undefined) {
             // Only a well-formed response to a server->client request may pass without a method.
-            const isResponse = hasId && (has("result") || has("error"));
+            const isResponse = has("id") && (has("result") || has("error"));
             if (!isResponse) {
                 this.writeError(id, INVALID_REQUEST, "[AgentBrake] BLOCK: unrecognised JSON-RPC message");
                 return;
@@ -229,209 +265,164 @@ export class BrakeProxy {
 
         const method = msg.method.trim().toLowerCase();
         if (!TOOL_CALL_METHODS.has(method)) {
-            if (TOOL_LIST_METHODS.has(method) && (typeof msg.id === "string" || typeof msg.id === "number")) {
-                this.trackBounded(this.pendingToolLists, this.idKey(msg.id));
-            }
+            if (TOOL_LIST_METHODS.has(method) && id !== null) this.responses.trackToolList(id);
             this.forward(msg);
             return;
         }
 
-        const parsed = this.parseToolCall(msg.params);
-        if (parsed === null) {
+        const respondTo = has("id") ? id : undefined;
+        try {
+            await this.handleToolCall(msg, respondTo);
+        } catch (err) {
+            this.failClosed(respondTo, err);
+        }
+    }
+
+    /** respondTo is undefined for notifications (no response may be sent). */
+    private async handleToolCall(msg: Record<string, unknown>, respondTo: JsonRpcId | undefined): Promise<void> {
+        const call = this.parseToolCall(msg.params);
+        if (call === null) {
             Logger.info("Rejected malformed tools/call");
-            this.writeError(hasId ? id : undefined, INVALID_PARAMS, "[AgentBrake] BLOCK: malformed tools/call params");
+            this.writeError(respondTo, INVALID_PARAMS, "[AgentBrake] BLOCK: malformed tools/call params");
             return;
         }
 
-        const blocked = await this.interceptRequest(hasId ? id : undefined, parsed.name, parsed.args);
-        if (!blocked) {
-            if (hasId && (typeof msg.id === "string" || typeof msg.id === "number")) {
-                this.trackCall(msg.id, parsed.name, parsed.args);
-            }
-            this.forward(msg);
+        // A result that cannot be matched to its call would escape the policies, so calls that
+        // would produce one are refused.
+        if (respondTo === null) {
+            this.writeError(null, INVALID_REQUEST, "[AgentBrake] BLOCK: request id must be a string or number");
+            return;
         }
-    }
-
-    /** Returns name and arguments if params is a well-formed tools/call payload, else null. */
-    private parseToolCall(params: unknown): { name: string; args: Record<string, unknown> } | null {
-        if (params === null || typeof params !== "object" || Array.isArray(params)) return null;
-        const p = params as Record<string, unknown>;
-        if (typeof p.name !== "string" || p.name.length === 0) return null;
-        if (p.arguments === undefined) return { name: p.name, args: {} };
-        if (p.arguments === null || typeof p.arguments !== "object" || Array.isArray(p.arguments)) return null;
-        return { name: p.name, args: p.arguments as Record<string, unknown> };
-    }
-
-    private validId(id: unknown): JsonRpcId {
-        return typeof id === "string" || typeof id === "number" ? id : null;
-    }
-
-    /** Forward exactly what was parsed (re-serialised), so the server sees what the policies saw. */
-    private forward(message: Record<string, unknown>): void {
-        this.child?.stdin?.write(JSON.stringify(message) + "\n");
-    }
-
-    /**
-     * Run the policy chain. Returns true when the call must NOT be forwarded.
-     * respondTo is undefined for notifications (no response may be sent).
-     *
-     * Two phases: every policy validates first (no side effects); only if all of them pass does
-     * each policy commit (use up rate-limit quota, budget, approval tokens). A blocked call
-     * therefore costs nothing.
-     */
-    private async interceptRequest(respondTo: JsonRpcId | undefined, toolName: string, args: Record<string, unknown>): Promise<boolean> {
-        const request = toolCallRequest(toolName, args);
-        const currentState = this.monitor.getState();
-        const trace: TraceEntry[] = [];
-        const warnings: PolicyResult[] = [];
-
-        for (const policy of this.policies) {
-            let result: PolicyResult | null;
-            try {
-                result = await policy.validate(request, currentState);
-            } catch (err) {
-                trace.push({ policy: policy.name, verdict: "error" });
-                this.refuse(respondTo, toolName, trace, {
-                    policyName: policy.name,
-                    action: "block",
-                    reason: "Policy evaluation failed; call blocked."
-                }, err);
-                return true;
-            }
-
-            if (!result) {
-                trace.push({ policy: policy.name, verdict: "pass" });
-                continue;
-            }
-
-            switch (result.action) {
-                case "warn":
-                    trace.push({ policy: policy.name, verdict: "warn" });
-                    warnings.push(result);
-                    break;
-
-                case "block":
-                case "kill":
-                    trace.push({ policy: policy.name, verdict: result.action });
-                    this.refuse(respondTo, toolName, trace, result);
-                    return true;
-
-                case "sandbox":
-                    // Sandbox isolation is not implemented, so it is enforced as a block (fail closed).
-                    trace.push({ policy: policy.name, verdict: "block" });
-                    this.refuse(respondTo, toolName, trace, {
-                        policyName: result.policyName,
-                        action: "block",
-                        reason: `${result.reason} (sandbox isolation is not implemented; blocked)`
-                    });
-                    return true;
-
-                case "request_approval":
-                    trace.push({ policy: policy.name, verdict: "request_approval" });
-                    this.monitor.logAction("APPROVAL_REQUIRED", result.policyName);
-                    Logger.logEvent("APPROVAL_REQUIRED", {
-                        policy: result.policyName,
-                        tool: toolName,
-                        reason: result.reason,
-                        trace
-                    });
-                    this.writeApprovalError(respondTo, result);
-                    return true;
-
-                default:
-                    // Unknown action from a policy: fail closed.
-                    trace.push({ policy: policy.name, verdict: "block" });
-                    this.refuse(respondTo, toolName, trace, {
-                        policyName: result.policyName,
-                        action: "block",
-                        reason: "Unknown policy action; call blocked."
-                    });
-                    return true;
-            }
+        if (respondTo !== undefined && this.responses.isInFlight(respondTo)) {
+            this.writeError(respondTo, INVALID_REQUEST, "[AgentBrake] BLOCK: request id is already in flight");
+            return;
+        }
+        if (call.isTask) {
+            this.writeError(respondTo, INVALID_PARAMS, "[AgentBrake] BLOCK: task-augmented calls are not supported");
+            return;
         }
 
-        // Commit phase: the call will be forwarded.
-        for (const policy of this.policies) {
-            try {
-                policy.commit?.(request, currentState);
-            } catch (err) {
-                this.refuse(respondTo, toolName, trace, {
-                    policyName: policy.name,
-                    action: "block",
-                    reason: "Policy failed to record usage; call blocked."
-                }, err);
-                return true;
-            }
+        const decision = await this.engine.decide(toolCallRequest(call.name, call.args), this.monitor.getState());
+        if (this.terminating) return; // the session ended while the policies were deciding
+        if (!decision.allowed) {
+            this.refuse(respondTo, call.name, decision.trace, decision.verdict, decision.error);
+            return;
         }
 
-        for (const warning of warnings) {
-            this.monitor.logAction("WARN", warning.policyName);
+        for (const warning of decision.warnings) {
+            this.monitor.logAction("WARN");
             Logger.violation(warning.policyName, warning.reason, {
                 action: "WARN",
-                tool: toolName,
+                tool: call.name,
                 stats: this.monitor.getStats()
             });
         }
 
         // Only calls that were actually allowed count toward max_tool_calls.
         this.monitor.incrementToolCalls();
-        return false;
+        if (respondTo !== undefined) this.responses.trackCall(respondTo, call.name, call.args);
+        this.forward(msg);
     }
 
-    /** Record, log and answer a block or kill. */
+    /** Returns the call if params is a well-formed tools/call payload, else null. */
+    private parseToolCall(params: unknown): { name: string; args: Record<string, unknown>; isTask: boolean } | null {
+        if (params === null || typeof params !== "object" || Array.isArray(params)) return null;
+        const p = params as Record<string, unknown>;
+        if (typeof p.name !== "string" || p.name.length === 0) return null;
+        const isTask = p.task !== undefined;
+        if (p.arguments === undefined) return { name: p.name, args: {}, isTask };
+        if (p.arguments === null || typeof p.arguments !== "object" || Array.isArray(p.arguments)) return null;
+        return { name: p.name, args: p.arguments as Record<string, unknown>, isTask };
+    }
+
+    /** Forward exactly what was parsed (re-serialised), so the server sees what the policies saw. */
+    private forward(message: Record<string, unknown>): void {
+        const keepsUp = this.child?.stdin?.write(JSON.stringify(message) + "\n") ?? true;
+        if (!keepsUp) this.serverBusy = true;
+    }
+
+    /** Record, log and answer a refused call. */
     private refuse(respondTo: JsonRpcId | undefined, toolName: string, trace: TraceEntry[], verdict: Verdict, err?: unknown): void {
-        const action = verdict.action === "kill" ? "kill" : "block";
+        if (verdict.action === "request_approval") {
+            this.monitor.logAction("APPROVAL_REQUIRED");
+            Logger.logEvent("APPROVAL_REQUIRED", {
+                policy: verdict.policyName,
+                tool: toolName,
+                reason: verdict.reason,
+                trace
+            });
+            this.writeError(respondTo, APPROVAL_ERROR,
+                `[AgentBrake] APPROVAL_REQUIRED: ${verdict.reason}`,
+                { policy: verdict.policyName, action: "request_approval", status: "pending" });
+            return;
+        }
+
         this.monitor.setBlocked(verdict.reason);
-        this.monitor.logAction(action.toUpperCase(), verdict.policyName);
+        this.monitor.logAction(verdict.action);
         Logger.violation(verdict.policyName, verdict.reason, {
-            action: action.toUpperCase(),
+            action: verdict.action.toUpperCase(),
             tool: toolName,
             stats: this.monitor.getStats(),
             trace,
             ...(err !== undefined ? { error: err instanceof Error ? err.message : String(err) } : {})
         });
 
-        if (action === "kill") {
-            this.terminate(respondTo, { ...verdict, action });
-        } else {
-            this.writePolicyError(respondTo, { ...verdict, action });
-        }
+        if (verdict.action === "kill") this.killSession(respondTo, verdict);
+        else this.writePolicyError(respondTo, verdict);
     }
 
-    /** Answer the triggering call (if any), stop the server and exit non-zero. */
-    private terminate(respondTo: JsonRpcId | undefined, verdict: Verdict): void {
+    // ---- termination --------------------------------------------------------------------
+
+    /** Stop the server, answer the triggering call (if any) and exit non-zero. */
+    private killSession(respondTo: JsonRpcId | undefined, verdict: Verdict): void {
+        if (this.terminating) return;
+        Logger.info("KILL action triggered. Exiting proxy.", { policy: verdict.policyName });
+        this.terminate(1, replied => this.writePolicyError(respondTo, verdict, replied));
+    }
+
+    /**
+     * The server is stopped first, then the reply is written: a client that is not reading must
+     * not delay the kill. Exits once both are done, or after a short grace period.
+     */
+    private terminate(code: number, reply: (replied: () => void) => void): void {
         if (this.terminating) return;
         this.terminating = true;
         if (this.deadlineTimer) clearTimeout(this.deadlineTimer);
-        this.writePolicyError(respondTo, verdict, () => {
-            Logger.info("KILL action triggered. Exiting proxy.", { policy: verdict.policyName });
-            this.child?.kill();
-            this.exit(1);
+
+        const child = this.child;
+        let done = false;
+        const finish = () => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            // A server that ignores SIGTERM must not outlive the session.
+            if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+            this.exit(code);
+        };
+        const timer = setTimeout(finish, KILL_GRACE_MS);
+        const closed = new Promise<void>(resolve => {
+            if (child) child.once("close", () => resolve());
+            else resolve();
         });
+        child?.kill();
+        void Promise.all([closed, new Promise<void>(resolve => reply(resolve))]).then(finish);
     }
 
     /** Hard timer for policies with a deadline (max runtime), so it fires without a tool call. */
     private armDeadline(): void {
-        let first: { policy: Policy; at: number } | null = null;
-        for (const policy of this.policies) {
-            const at = policy.deadline?.();
-            if (typeof at === "number" && Number.isFinite(at) && (first === null || at < first.at)) {
-                first = { policy, at };
-            }
-        }
-        if (first === null) return;
-
-        const delay = Math.max(0, first.at - this.now());
+        const deadline = this.engine.deadline();
+        if (deadline === null) return;
+        const delay = Math.max(0, deadline.at - this.now());
         if (delay > MAX_TIMER_MS) return; // left to the per-call check
 
-        const { policy } = first;
+        const { policyName } = deadline;
         this.deadlineTimer = setTimeout(() => {
-            this.monitor.logAction("KILL", policy.name);
-            Logger.violation(policy.name, "Session deadline reached", {
+            this.monitor.logAction("KILL");
+            Logger.violation(policyName, "Session deadline reached", {
                 action: "KILL",
                 stats: this.monitor.getStats()
             });
-            this.terminate(undefined, { policyName: policy.name, action: "kill", reason: "Session deadline reached." });
+            this.killSession(undefined, { policyName, action: "kill", reason: "Session deadline reached." });
         }, delay);
         this.deadlineTimer.unref?.();
     }
@@ -456,98 +447,14 @@ export class BrakeProxy {
             return;
         }
 
-        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-            const msg = parsed as Record<string, unknown>;
-            this.observeResponse(msg);
-            const filtered = this.filterToolList(msg);
-            if (filtered) {
-                this.writeLine(JSON.stringify(filtered));
-                return;
-            }
-        }
-
-        this.writeLine(line);
-    }
-
-    private trackCall(id: string | number, toolName: string, args: Record<string, unknown>): void {
-        if (this.pendingCalls.size >= MAX_TRACKED_CALLS) {
-            const oldest = this.pendingCalls.keys().next().value;
-            if (oldest !== undefined) this.pendingCalls.delete(oldest);
-        }
-        this.pendingCalls.set(this.idKey(id), { toolName, args });
-    }
-
-    private trackBounded(set: Set<string>, key: string): void {
-        if (set.size >= MAX_TRACKED_CALLS) {
-            const oldest = set.values().next().value;
-            if (oldest !== undefined) set.delete(oldest);
-        }
-        set.add(key);
-    }
-
-    private idKey(id: string | number): string {
-        return `${typeof id}:${String(id)}`;
-    }
-
-    private isResponse(msg: Record<string, unknown>): msg is Record<string, unknown> & { id: string | number } {
-        return msg.method === undefined && (typeof msg.id === "string" || typeof msg.id === "number");
-    }
-
-    /**
-     * If msg answers a tools/list request, return a copy without the tools some policy would
-     * always refuse, so the model is never offered them. Returns null when nothing changes.
-     */
-    private filterToolList(msg: Record<string, unknown>): Record<string, unknown> | null {
-        if (!this.isResponse(msg)) return null;
-        const key = this.idKey(msg.id);
-        if (!this.pendingToolLists.delete(key)) return null;
-
-        const result = msg.result as Record<string, unknown> | undefined;
-        if (!result || typeof result !== "object" || !Array.isArray(result.tools)) return null;
-
-        const visible = result.tools.filter(tool => {
-            const name = (tool as Record<string, unknown> | null)?.name;
-            if (typeof name !== "string") return false; // malformed entry: do not relay
-            return this.policies.every(p => {
-                try {
-                    return p.isToolVisible?.(name) ?? true;
-                } catch {
-                    return false; // fail closed: hide
-                }
-            });
-        });
-        if (visible.length === result.tools.length) return null;
-
-        Logger.logEvent("TOOLS_HIDDEN", { hidden: result.tools.length - visible.length, shown: visible.length });
-        return { ...msg, result: { ...result, tools: visible } };
-    }
-
-    /** Feed real tool outcomes to policies that want them (circuit breaker, flow tracking). */
-    private observeResponse(msg: Record<string, unknown>): void {
-        if (!this.isResponse(msg)) return;
-
-        const key = this.idKey(msg.id);
-        const call = this.pendingCalls.get(key);
-        if (call === undefined) return;
-        this.pendingCalls.delete(key);
-
-        const result = msg.result as Record<string, unknown> | undefined;
-        const success = msg.error === undefined && !(result && typeof result === "object" && result.isError === true);
-        const outcome: ToolOutcome = { toolName: call.toolName, args: call.args, success, result: msg.result };
-
-        for (const policy of this.policies) {
-            try {
-                policy.observeResult?.(outcome);
-            } catch (err) {
-                Logger.info("Policy observeResult failed", { policy: policy.name, error: String(err) });
-            }
-        }
+        const replacement = this.responses.process(parsed);
+        this.writeLine(replacement === null ? line : JSON.stringify(replacement));
     }
 
     // ---- output -------------------------------------------------------------------------
 
     private writeLine(line: string, callback?: () => void): void {
-        this.output.write(line + "\n", callback);
+        if (!this.output.write(line + "\n", callback)) this.child?.stdout?.pause();
     }
 
     private writeError(id: JsonRpcId | undefined, code: number, message: string, data?: Record<string, unknown>, callback?: () => void): void {
@@ -568,11 +475,5 @@ export class BrakeProxy {
             `[AgentBrake] ${verdict.action.toUpperCase()}: ${verdict.reason}`,
             { policy: verdict.policyName, action: verdict.action },
             callback);
-    }
-
-    private writeApprovalError(id: JsonRpcId | undefined, result: { policyName: string; reason: string }): void {
-        this.writeError(id, APPROVAL_ERROR,
-            `[AgentBrake] APPROVAL_REQUIRED: ${result.reason}`,
-            { policy: result.policyName, action: "request_approval", status: "pending" });
     }
 }

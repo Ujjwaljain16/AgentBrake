@@ -100,7 +100,7 @@ describe("config loading fails closed", () => {
         process.env.AGENT_BRAKE_ALLOW_INVALID_CONFIG = "1";
         const { config, policies } = bootstrap();
         expect(config.agent.name).toBe("safe-fallback-agent");
-        expect(policies).toEqual([]);
+        expect(policies.map(p => p.name)).toEqual(["MaxToolCallsPolicy"]);
     });
 
     it("parses the opt-in flag strictly", () => {

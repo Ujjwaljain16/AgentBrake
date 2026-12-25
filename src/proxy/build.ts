@@ -2,7 +2,7 @@ import { AgentBrakeConfig } from "../config/schema.js";
 import { ConfigLoader, ConfigError, defaultConfig, isAllowInvalidConfig } from "../config/loader.js";
 import { Logger } from "../monitor/logger.js";
 import { Policy } from "../policy/types.js";
-import { MaxToolCallsPolicy } from "../policy/policies/MaxToolCallsPolicy.js";
+import { MaxToolCallsPolicy, DEFAULT_MAX_TOOL_CALLS } from "../policy/policies/MaxToolCallsPolicy.js";
 import { AllowedToolsPolicy } from "../policy/policies/AllowedToolsPolicy.js";
 import { DeniedToolsPolicy } from "../policy/policies/DeniedToolsPolicy.js";
 import { MaxRuntimePolicy } from "../policy/policies/MaxRuntimePolicy.js";
@@ -14,6 +14,7 @@ import { BudgetPolicy } from "../policy/policies/BudgetPolicy.js";
 import { ArgumentRulesPolicy } from "../policy/policies/ArgumentRulesPolicy.js";
 import { FlowPolicy } from "../policy/policies/FlowPolicy.js";
 import { Platform } from "../policy/semantic/paths.js";
+import { DEFAULT_MAX_MESSAGE_BYTES } from "./interceptor.js";
 
 export interface BuildOptions {
     /** Path semantics for path rules and flow sources (default: the host platform). */
@@ -49,11 +50,13 @@ export function buildPolicies(config: AgentBrakeConfig, options: BuildOptions = 
             security.granular_rules.map(rule => ({ ...rule, action: rule.action ?? defaultAction }))
         ));
     }
-    if (security.argument_rules?.length) {
-        policies.push(new ArgumentRulesPolicy(security.argument_rules, global?.on_violation ?? "block", options));
-    }
+    // Before the argument rules: resolve_dns looks host names up, which would send out a secret
+    // hidden in one before flow tracking had a chance to refuse the call.
     if (config.policies.flow) {
         policies.push(new FlowPolicy(config.policies.flow, options));
+    }
+    if (security.argument_rules?.length) {
+        policies.push(new ArgumentRulesPolicy(security.argument_rules, global?.on_violation ?? "block", options));
     }
     if (security.require_approval) {
         policies.push(new ApprovalPolicy(security.require_approval));
@@ -75,7 +78,21 @@ export function buildPolicies(config: AgentBrakeConfig, options: BuildOptions = 
         ));
     }
 
+    if (policies.length === 0) {
+        Logger.info(`WARNING: the configuration enables no policies; applying a ${DEFAULT_MAX_TOOL_CALLS}-call limit.`);
+        policies.push(new MaxToolCallsPolicy(DEFAULT_MAX_TOOL_CALLS));
+    }
     return policies;
+}
+
+/** Client message size limit from the environment. A value that is not a byte count stops startup. */
+export function maxMessageBytes(env: NodeJS.ProcessEnv = process.env): number {
+    const raw = env.AGENT_BRAKE_MAX_MESSAGE_BYTES?.trim();
+    if (!raw) return DEFAULT_MAX_MESSAGE_BYTES;
+    if (!/^[1-9]\d*$/.test(raw) || !Number.isSafeInteger(Number(raw))) {
+        throw new ConfigError(`AGENT_BRAKE_MAX_MESSAGE_BYTES must be a positive whole number of bytes, got '${raw}'`);
+    }
+    return Number(raw);
 }
 
 /**
@@ -85,7 +102,7 @@ export function buildPolicies(config: AgentBrakeConfig, options: BuildOptions = 
  */
 export function bootstrap(env: NodeJS.ProcessEnv = process.env): { config: AgentBrakeConfig; policies: Policy[] } {
     try {
-        const config = ConfigLoader.load();
+        const config = ConfigLoader.load(undefined, env);
         return { config, policies: buildPolicies(config) };
     } catch (err) {
         if (!isAllowInvalidConfig(env)) {

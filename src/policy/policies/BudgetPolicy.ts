@@ -1,5 +1,4 @@
-import { CallToolRequest } from "@modelcontextprotocol/sdk/types.js";
-import { AgentRuntimeState, Policy, PolicyResult } from "../types.js";
+import { CallToolRequest, AgentRuntimeState, Policy, PolicyResult } from "../types.js";
 
 export interface ToolCost {
     tool: string;

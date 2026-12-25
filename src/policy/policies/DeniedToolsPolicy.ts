@@ -1,5 +1,4 @@
-import { CallToolRequest } from "@modelcontextprotocol/sdk/types.js";
-import { AgentRuntimeState, Policy, PolicyResult } from "../types.js";
+import { CallToolRequest, AgentRuntimeState, Policy, PolicyResult } from "../types.js";
 
 /** Blocks an explicit list of tool names. Evaluated before the allow-list. */
 export class DeniedToolsPolicy implements Policy {

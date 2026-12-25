@@ -5,14 +5,15 @@
  */
 
 export { BrakeProxy, BrakeProxyOptions, childEnvironment, DEFAULT_MAX_MESSAGE_BYTES, DEFAULT_MAX_RESPONSE_BYTES } from "./proxy/interceptor.js";
-export { buildPolicies, bootstrap, BuildOptions } from "./proxy/build.js";
+export { buildPolicies, bootstrap, maxMessageBytes, BuildOptions } from "./proxy/build.js";
+export { PolicyEngine, Decision, Verdict, DEFAULT_POLICY_TIMEOUT_MS } from "./proxy/engine.js";
 export { LineFramer, FrameEvent } from "./proxy/framing.js";
 
 export { ConfigLoader, ConfigError, defaultConfig, ignoredSettings } from "./config/loader.js";
 export * from "./config/schema.js";
 
 export {
-    Policy, PolicyResult, PolicyViolation, AgentRuntimeState, ToolOutcome, TraceEntry,
+    CallToolRequest, Policy, PolicyResult, PolicyViolation, AgentRuntimeState, ToolOutcome, TraceEntry,
     toolCallRequest, canonicalJson
 } from "./policy/types.js";
 export { MaxToolCallsPolicy } from "./policy/policies/MaxToolCallsPolicy.js";

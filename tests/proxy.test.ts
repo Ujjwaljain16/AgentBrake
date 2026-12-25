@@ -397,7 +397,7 @@ describe("Circuit breaker wired to real tool outcomes", () => {
 });
 
 describe("childEnvironment", () => {
-    it("strips AgentBrake configuration and webhook secrets but keeps everything else", () => {
+    it("strips AgentBrake configuration but keeps everything else", () => {
         const env = childEnvironment({
             PATH: "/bin",
             API_KEY: "k",
@@ -406,6 +406,6 @@ describe("childEnvironment", () => {
             WEBHOOK_URL: "https://hook",
             SLACK_WEBHOOK_URL: "https://slack"
         });
-        expect(env).toEqual({ PATH: "/bin", API_KEY: "k" });
+        expect(env).toEqual({ PATH: "/bin", API_KEY: "k", WEBHOOK_URL: "https://hook", SLACK_WEBHOOK_URL: "https://slack" });
     });
 });

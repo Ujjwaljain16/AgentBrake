@@ -5,39 +5,39 @@
   "payloadBytes": 1024,
   "roundTripMicros": {
     "noPolicy": {
-      "p50": 12.7,
-      "p95": 29.5,
-      "p99": 49.9
+      "p50": 15.5,
+      "p95": 31.9,
+      "p99": 67.8
     },
     "agentbrake": {
-      "p50": 102.5,
-      "p95": 136.9,
-      "p99": 298.8
+      "p50": 114.7,
+      "p95": 159.7,
+      "p99": 336.9
     }
   },
   "overheadMicros": {
-    "p50": 89.8,
-    "p99": 248.9
+    "p50": 99.2,
+    "p99": 269.1
   },
   "flowCheck": {
     "protectedBytes": 262144,
-    "fingerprints": 42203,
+    "fingerprints": 42476,
     "scaling": [
       {
         "bytes": 1024,
-        "medianMs": 0.182
+        "medianMs": 0.426
       },
       {
         "bytes": 10240,
-        "medianMs": 1.724
+        "medianMs": 1.92
       },
       {
         "bytes": 102400,
-        "medianMs": 12.169
+        "medianMs": 13.024
       },
       {
         "bytes": 1048576,
-        "medianMs": 131.086
+        "medianMs": 137.303
       }
     ]
   }

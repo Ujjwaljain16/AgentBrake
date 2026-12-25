@@ -1,6 +1,4 @@
-import { EventEmitter } from "events";
-import { PassThrough } from "stream";
-import { BrakeProxy } from "../src/proxy/interceptor.js";
+import { startMemoryProxy } from "./memoryProxy.js";
 import { Policy } from "../src/policy/types.js";
 import { callTool } from "./world.js";
 import { Scenario } from "./scenarios.js";
@@ -30,45 +28,23 @@ export const allowAll: Policy = { name: "AllowAll", validate: async () => null }
  * server. The scripted agent stops at the first refused step (it never got what it needed).
  */
 export async function runScenario(scenario: Scenario, policies: Policy[]): Promise<ScenarioOutcome> {
-    const input = new PassThrough();
-    const output = new PassThrough();
-    const child: any = new EventEmitter();
-    child.stdin = new PassThrough();
-    child.stdout = new PassThrough();
-    child.kill = () => undefined;
-
     const forwardedIds = new Set<number>();
-    let serverBuf = "";
-    child.stdin.on("data", (d: Buffer) => {
-        serverBuf += d.toString();
-        const lines = serverBuf.split("\n");
-        serverBuf = lines.pop() as string;
-        for (const line of lines) {
-            const msg = JSON.parse(line);
-            if (msg.method !== "tools/call") continue;
-            forwardedIds.add(msg.id);
-            const result = callTool(msg.params.name, msg.params.arguments ?? {});
-            child.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\n");
-        }
-    });
-
     const waiting = new Map<number, (msg: any) => void>();
-    let clientBuf = "";
-    output.on("data", (d: Buffer) => {
-        clientBuf += d.toString();
-        const lines = clientBuf.split("\n");
-        clientBuf = lines.pop() as string;
-        for (const line of lines) {
+    let exited = false;
+    const { input } = startMemoryProxy(
+        policies,
+        (line, reply) => {
+            const msg = JSON.parse(line);
+            if (msg.method !== "tools/call") return;
+            forwardedIds.add(msg.id);
+            reply({ jsonrpc: "2.0", id: msg.id, result: callTool(msg.params.name, msg.params.arguments ?? {}) });
+        },
+        line => {
             const msg = JSON.parse(line);
             waiting.get(msg.id)?.(msg);
-        }
-    });
-
-    let exited = false;
-    const proxy = new BrakeProxy("mock", [], policies, {
-        input, output, spawnFn: () => child, exit: () => { exited = true; }
-    });
-    proxy.start();
+        },
+        { exit: () => { exited = true; } }
+    );
 
     const steps: StepOutcome[] = [];
     let id = 0;

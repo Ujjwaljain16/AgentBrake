@@ -6,18 +6,26 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
+        os: [ubuntu-latest]
         node-version: [20, 22, 24]
+        include:
+          - { os: windows-latest, node-version: 22 }
+          - { os: macos-latest, node-version: 22 }
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Use Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ matrix.node-version }}
           cache: 'npm'
@@ -34,7 +42,7 @@ jobs:
   docker-build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Build image (no push)
         run: docker build -t agentbrake:ci .
       - name: Smoke test (no command prints usage and exits 1)
@@ -42,6 +50,8 @@ jobs:
           set +e
           docker run --rm agentbrake:ci node dist/src/proxy/index.js
           test $? -eq 1
+      - name: Demo runs inside the image
+        run: docker run --rm agentbrake:ci node dist/examples/research-agent.js
 
   # Publishes with npm trusted publishing (OIDC): no npm token is stored anywhere. The package's
   # Trusted Publisher on npmjs.com must name this repository and workflow file (ci.yml).
@@ -54,9 +64,9 @@ jobs:
       id-token: write   # lets npm exchange GitHub's OIDC token for a short-lived publish credential
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
           cache: 'npm'
@@ -92,7 +102,7 @@ jobs:
       HAS_DOCKERHUB: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Skip when Docker Hub credentials are not configured
         if: env.HAS_DOCKERHUB != 'true'
@@ -100,7 +110,7 @@ jobs:
 
       - name: Log in to Docker Hub
         if: env.HAS_DOCKERHUB == 'true'
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -114,7 +124,7 @@ jobs:
 
       - name: Build and push Docker image
         if: env.HAS_DOCKERHUB == 'true'
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
         with:
           context: .
           push: true

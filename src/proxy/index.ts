@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import * as path from "path";
-import { BrakeProxy, DEFAULT_MAX_MESSAGE_BYTES } from "./interceptor.js";
-import { bootstrap } from "./build.js";
+import { BrakeProxy } from "./interceptor.js";
+import { bootstrap, maxMessageBytes } from "./build.js";
 import { Logger } from "../monitor/logger.js";
 
 const args = process.argv.slice(2);
@@ -17,7 +17,9 @@ if (!command) {
 
 let config;
 let policies;
+let maxBytes;
 try {
+    maxBytes = maxMessageBytes();
     ({ config, policies } = bootstrap());
 } catch (err) {
     console.error(`[AgentBrake] Refusing to start: ${err instanceof Error ? err.message : String(err)}`);
@@ -25,19 +27,19 @@ try {
     process.exit(2);
 }
 
-const envMax = Number(process.env.AGENT_BRAKE_MAX_MESSAGE_BYTES);
-const maxMessageBytes = Number.isFinite(envMax) && envMax > 0 ? envMax : DEFAULT_MAX_MESSAGE_BYTES;
-
 // Command arguments may contain secrets (tokens, keys), so only the executable name and the
 // argument count are logged.
 Logger.info("Starting AgentBrake", {
     version: config.version,
     agent: config.agent.name,
-    trust: config.agent.trust_level,
     activePolicies: policies.map(p => p.name),
     target: path.basename(command),
     targetArgCount: commandArgs.length
 });
 
-const proxy = new BrakeProxy(command, commandArgs, policies, { maxMessageBytes });
+const proxy = new BrakeProxy(command, commandArgs, policies, { maxMessageBytes: maxBytes });
 proxy.start();
+
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+    process.on(signal, () => proxy.stop(1));
+}

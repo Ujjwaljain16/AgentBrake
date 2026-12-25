@@ -1,7 +1,6 @@
-import { CallToolRequest } from "@modelcontextprotocol/sdk/types.js";
-import { AgentRuntimeState, Policy, PolicyResult } from "../types.js";
+import { CallToolRequest, AgentRuntimeState, Policy, PolicyResult } from "../types.js";
 import { GranularRule } from "../../config/schema.js";
-import { compileSafeRegex } from "../safeRegex.js";
+import { compileSafeRegex, testWithin } from "../safeRegex.js";
 
 /** Argument values longer than this are never regex-tested (bounds ReDoS cost) and fail closed. */
 export const MAX_ARGUMENT_VALUE_LENGTH = 8192;
@@ -33,30 +32,28 @@ export class GranularAccessPolicy implements Policy {
         }));
     }
 
-    async validate(request: CallToolRequest, state: AgentRuntimeState): Promise<PolicyResult | null> {
+    async validate(request: CallToolRequest, _state: AgentRuntimeState): Promise<PolicyResult | null> {
         const toolName = request.params.name;
         const args = (request.params.arguments || {}) as Record<string, unknown>;
         const applicableRules = this.rules.filter(compiled => compiled.rule.tool === toolName);
 
+        let warning: PolicyResult | null = null;
         for (const { rule, deny, allow } of applicableRules) {
-            if (deny && this.matchesAll(args, deny, "deny")) {
-                return {
-                    policyName: this.name,
-                    action: rule.action || "block",
-                    reason: `Tool '${toolName}' arguments match DENY pattern.`
-                };
-            }
+            let problem: string | null = null;
+            if (deny && this.matchesAll(args, deny, "deny")) problem = "match DENY pattern";
+            else if (allow && !this.matchesAll(args, allow, "allow")) problem = "do not match ALLOW pattern";
+            if (!problem) continue;
 
-            if (allow && !this.matchesAll(args, allow, "allow")) {
-                return {
-                    policyName: this.name,
-                    action: rule.action || "block",
-                    reason: `Tool '${toolName}' arguments do not match ALLOW pattern.`
-                };
-            }
+            const result: PolicyResult = {
+                policyName: this.name,
+                action: rule.action || "block",
+                reason: `Tool '${toolName}' arguments ${problem}.`
+            };
+            if (result.action !== "warn") return result;
+            warning ??= result;
         }
 
-        return null;
+        return warning;
     }
 
     private compile(patterns: Record<string, string>): CompiledMatchers {
@@ -79,7 +76,7 @@ export class GranularAccessPolicy implements Policy {
                 if (mode === "deny") continue;
                 return false;
             }
-            if (!regex.test(text)) return false;
+            if (!testWithin(regex, text)) return false;
         }
         return true;
     }

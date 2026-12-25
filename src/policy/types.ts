@@ -1,12 +1,19 @@
-import { CallToolRequest } from "@modelcontextprotocol/sdk/types.js";
 import { TrustLevel, ViolationAction } from "../config/schema.js";
+
+/** The part of an MCP tools/call request that policies see. */
+export interface CallToolRequest {
+    method: "tools/call";
+    params: { name: string; arguments?: Record<string, unknown> };
+}
 
 export interface AgentRuntimeState {
     toolCallsCount: number;
+    /** Whether any call has been refused in this session. */
     blocked: boolean;
     violationReason?: string;
+    /** @deprecated Always "sandbox"; trust levels are not enforced. */
     trustLevel: TrustLevel;
-    /** Number of entries in the bounded decision history (see RuntimeMonitor). */
+    /** Refusals and warnings so far. */
     decisions: number;
 }
 
@@ -27,6 +34,8 @@ export interface ToolOutcome {
     success: boolean;
     /** The JSON-RPC `result` value (undefined for an error response). */
     result?: unknown;
+    /** The JSON-RPC `error` value, if the server answered with one. */
+    error?: unknown;
 }
 
 export interface Policy {
@@ -66,6 +75,11 @@ export interface TraceEntry {
 /** Build the request object policies see from a validated tool name and arguments. */
 export function toolCallRequest(name: string, args: Record<string, unknown>): CallToolRequest {
     return { method: "tools/call", params: { name, arguments: args } };
+}
+
+/** Set form of a config field that is one tool name or a list of them. */
+export function toolSet(tool: string | string[]): Set<string> {
+    return new Set(Array.isArray(tool) ? tool : [tool]);
 }
 
 /** Stable JSON: object keys sorted at every level, so argument order never matters. */
